@@ -11,4 +11,4 @@
 | USB storage, serial, Ethernet, CAN, robotics and input | Protection on real systems | Untested on hardware |
 | Native port recovery, VBUS switching, USB4 and Thunderbolt | Platform extensions | Pending |
 
-Release workflows build on Ubuntu 22.04 and declare glibc 2.35 for Debian artifacts. musl compatibility and older glibc targets are pending.
+Release workflows build on Ubuntu 22.04 and declare glibc 2.35 for Debian artifacts. An experimental static ARM64 musl build ran the fallback scenario in a Linux container. Release workflow artifacts currently target glibc. An x86_64 musl runtime check and older glibc targets are pending.

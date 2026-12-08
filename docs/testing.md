@@ -12,7 +12,7 @@ Start with an isolated test device and collect a baseline with `usbteroid doctor
 
 ## Performance
 
-`cargo bench --bench core` measures virtual fixture creation, inventory cloning, combined assessment and decision, and monitor update. Benchmark values are host-specific. Targets are under 0.1% idle CPU, under 1% typical monitoring CPU, at most 15 MB RSS, at most 10 MB release binary, 100 ms attachment detection and 1 s fallback detection. Measure native CPU and RSS with an idle process and representative hotplug workload. Measure netlink-to-output latency separately from connection stabilization. Physical throughput, idle CPU and long-running stability remain to be measured.
+`cargo bench --bench core` measures virtual fixture creation, inventory cloning, combined assessment and decision, and monitor update. Benchmark values are host-specific. Targets are under 0.1% idle CPU, under 1% typical monitoring CPU, at most 15 MB RSS, at most 10 MB release binary, 100 ms attachment detection and 1 s fallback detection. Measure native CPU and RSS with an idle process and representative hotplug workload. Measure netlink-to-output latency separately from connection stabilization. Physical throughput, native hotplug timing, sustained CPU usage and long-running stability remain to be measured.
 
 One macOS ARM64 release run with Rust 1.91.1 measured the following virtual times in microseconds. Each row includes four synthetic topology nodes in addition to the device count.
 
@@ -22,3 +22,8 @@ One macOS ARM64 release run with Rust 1.91.1 measured the following virtual time
 | 10 | 22 | 11 | 3 | 41 |
 | 100 | 141 | 50 | 34 | 230 |
 | 1000 | 1355 | 401 | 988 | 2456 |
+
+
+A Linux ARM64 container with two virtual root hubs reported 2,380 KiB RSS and peak RSS during a quiet watch session. CPU usage was below the measurement resolution over five idle seconds at 100 CPU ticks per second. This measurement does not establish the 0.1% target on physical hardware.
+
+Example optimized builds from development verification measured 1,355,176 bytes for Linux x86_64 glibc, 1,118,936 bytes for Linux ARM64 glibc, 1,173,000 bytes for Linux ARM64 static musl, and 905,504 bytes for macOS ARM64 Core/Mock. Build sizes may vary by toolchain, target and revision.
