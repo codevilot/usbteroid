@@ -6,14 +6,16 @@ permissions:
 jobs:
   dummy-hcd:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.91.1
       - run: cargo build --locked --release
       - name: Exercise a dummy gadget in the hosted VM
+        id: hosted
         run: |
           if ! modinfo dummy_hcd >/dev/null 2>&1 && ! test -d /sys/module/dummy_hcd; then
-            echo 'SKIP: dummy_hcd unavailable in the hosted kernel'
+            echo 'qemu=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           sudo modprobe dummy_hcd
@@ -22,3 +24,14 @@ jobs:
             sudo mount -t configfs configfs /sys/kernel/config
           fi
           sudo scripts/test-dummy-hcd.sh target/release/usbteroid
+      - if: steps.hosted.outputs.qemu == 'true'
+        name: Install an isolated QEMU test kernel
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends qemu-system-x86 linux-image-generic busybox-static cpio zstd
+      - if: steps.hosted.outputs.qemu == 'true'
+        name: Run the gadget test in QEMU
+        run: |
+          image=$(find /boot -name 'vmlinuz-*-generic' | sort -V | tail -1)
+          test -n "$image"
+          sudo scripts/test-qemu.sh target/release/usbteroid "${image#/boot/vmlinuz-}"
