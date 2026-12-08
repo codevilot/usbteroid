@@ -1,4 +1,5 @@
 mod descriptors;
+mod power;
 mod probe;
 mod rebind;
 mod uevent;
@@ -24,6 +25,7 @@ use std::{
 pub struct Linux {
     root: PathBuf,
     events: Option<uevent::Socket>,
+    power_target: Option<String>,
     trace: OnceLock<(Support, Vec<crate::backend::TraceFormat>)>,
 }
 
@@ -32,12 +34,18 @@ impl Default for Linux {
         Self {
             root: "/sys/bus/usb/devices".into(),
             events: None,
+            power_target: None,
             trace: OnceLock::new(),
         }
     }
 }
 
 impl Linux {
+    /// Authorize a single isolated experiment selected by the caller.
+    pub fn authorize_power_experiment(&mut self, path: &str) {
+        self.power_target = Some(path.to_owned());
+    }
+
     pub fn subscribe(&mut self) -> Result<(), Error> {
         self.events = Some(uevent::Socket::open()?);
         Ok(())
@@ -251,6 +259,41 @@ impl Backend for Linux {
         }
     }
 
+    fn sample_payload(&self, device: &Device) -> Result<Option<u64>, Error> {
+        if usbmon::support() != Support::Supported {
+            return Ok(None);
+        }
+        let (capture, _, truncated) = usbmon::capture(Duration::from_secs(1))?;
+        let after = self.snapshot()?;
+        let stable = after.iter().any(|d| {
+            d.path == device.path
+                && d.bus == device.bus
+                && d.address == device.address
+                && d.speed == device.speed
+                && same_physical_device(device, d, &after)
+        });
+        if !stable || truncated || capture.address_limit_reached {
+            return Ok(None);
+        }
+        Ok(capture
+            .finish()
+            .get(&(device.bus, device.address))
+            .map(|stats| stats.payload_bytes))
+    }
+
+    fn controller_kind(&self, device: &Device) -> Option<&'static str> {
+        let root = fs::canonicalize(self.root.join(&device.root)).ok()?;
+        let driver = link_name(&root.parent()?.join("driver"))?;
+        Some(match driver.as_str() {
+            "xhci_hcd" | "xhci-pci" => "xhci",
+            "tegra-xusb" => "tegra-xusb",
+            "ehci-pci" | "ehci-platform" => "ehci",
+            "vhci_hcd" => "usbip-vhci",
+            "dummy_hcd" => "dummy-hcd",
+            _ => "other",
+        })
+    }
+
     fn trace_formats(&self) -> Vec<crate::backend::TraceFormat> {
         self.trace.get_or_init(probe::xhci_formats).1.clone()
     }
@@ -311,6 +354,14 @@ impl Backend for Linux {
     fn recover(&mut self, target: &Device, action: Action) -> Result<(), Error> {
         if target.protected {
             return Err(Error::Unsupported("protected USB device"));
+        }
+        if action == Action::PowerCycle {
+            if self.power_target.as_deref() != Some(&target.path) {
+                return Err(Error::Unsupported(
+                    "isolated port power experiment requires approval",
+                ));
+            }
+            return power::run(self, target);
         }
         if action == Action::DriverRebind {
             return rebind::run(self, target);
@@ -384,6 +435,7 @@ mod tests {
         let devices = Linux {
             root: fixture,
             events: None,
+            power_target: None,
             trace: OnceLock::new(),
         }
         .snapshot()?;

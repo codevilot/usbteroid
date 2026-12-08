@@ -47,6 +47,8 @@ test -n "$fixture"
 port=${fixture##*/}
 "$binary" --json --device "$port" | grep -F 'USBteroid virtual fixture'
 "$binary" tree --json --device "$port" | grep -F '"parent":'
+"$binary" test --device "$port" --dry-run --json | grep -F '"recovery":null'
+
 printf '\n' > "$gadget/UDC"
 wait "$watcher"
 watcher=

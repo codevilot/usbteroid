@@ -42,3 +42,20 @@ fn native_apply_requires_explicit_isolation_approval() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--approve-isolated"));
 }
+
+#[test]
+fn hardware_experiment_requires_explicit_isolation_approval() {
+    let output = Command::new(env!("CARGO_BIN_EXE_usbteroid"))
+        .args([
+            "test",
+            "--device",
+            "1-1",
+            "--method",
+            "power-cycle",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--approve-isolated"));
+}

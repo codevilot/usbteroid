@@ -1,4 +1,5 @@
 mod audit;
+mod hardware;
 mod service;
 #[cfg(all(target_os = "linux", feature = "linux-native"))]
 mod telemetry;
@@ -64,6 +65,15 @@ enum Command {
         #[arg(long, requires = "communication_fault")]
         rebind: bool,
     },
+    /// Inspect hardware and optionally run one approved isolated experiment.
+    Test {
+        #[arg(long, value_enum, requires = "device")]
+        method: Option<hardware::Method>,
+        #[arg(long, requires_all = ["device", "method"])]
+        apply: bool,
+        #[arg(long, value_enum, default_value_t = hardware::Environment::Unspecified)]
+        environment: hardware::Environment,
+    },
     Auto,
     Bandwidth {
         /// Sample bulk and interrupt USB completions through Linux usbmon.
@@ -102,11 +112,13 @@ fn selected(args: &Args, device: &Device) -> bool {
 
 pub fn run() -> Result {
     let args = Args::parse();
-    if matches!(args.command, Some(Command::Heal { apply: true, .. }))
-        && !args.dry_run
+    if matches!(
+        args.command,
+        Some(Command::Heal { apply: true, .. } | Command::Test { apply: true, .. })
+    ) && !args.dry_run
         && !args.approve_isolated
     {
-        return Err("heal --apply requires --device and --approve-isolated".into());
+        return Err("--apply requires --device and --approve-isolated".into());
     }
 
     match &args.command {
@@ -148,6 +160,19 @@ pub fn run() -> Result {
 #[cfg(all(target_os = "linux", feature = "linux-native"))]
 fn native(args: &Args) -> Result {
     let mut backend = usbteroid::backend::linux::Linux::default();
+    if matches!(
+        args.command,
+        Some(Command::Test {
+            apply: true,
+            method: Some(hardware::Method::PowerCycle),
+            ..
+        })
+    ) && !args.dry_run
+        && args.approve_isolated
+        && let Some(path) = &args.device
+    {
+        backend.authorize_power_experiment(path);
+    }
     if matches!(args.command, Some(Command::Watch | Command::Auto))
         && let Err(error) = backend.subscribe()
         && !args.quiet
@@ -232,6 +257,19 @@ fn execute(args: &Args, backend: &mut dyn Backend) -> Result {
     }
     match args.command {
         Some(Command::Watch | Command::Auto) => watch(args, backend, snapshot),
+        Some(Command::Test {
+            method,
+            apply,
+            environment,
+        }) => hardware::run(
+            args,
+            backend,
+            &snapshot,
+            &devices,
+            method,
+            apply && !args.dry_run,
+            environment,
+        ),
         Some(Command::Tree) => tree(args, &snapshot, &devices),
         Some(Command::Bandwidth { usbmon: true }) => {
             #[cfg(all(target_os = "linux", feature = "linux-native"))]

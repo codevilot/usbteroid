@@ -17,13 +17,20 @@ pub(super) fn port_power(root: &Path, device: Option<&Device>) -> Support {
     let Some(port) = device.path.rsplit(['-', '.']).next() else {
         return Support::Unsupported;
     };
-    let hub = root.join(parent);
-    let interface = parent
-        .strip_prefix("usb")
-        .map_or_else(|| parent.clone(), |bus| format!("{bus}-0"));
-    let control = hub.join(format!("{interface}:1.0/{parent}-port{port}/disable"));
-    match fs::metadata(control) {
-        Ok(_) => Support::Unverified,
+    let control = super::power::port_dir(root, parent, port).join("disable");
+    match fs::metadata(&control) {
+        Ok(_) => match super::path_access(&control, libc::W_OK) {
+            Ok(()) => Support::Unverified,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Support::PermissionRequired
+            }
+            Err(_) => Support::Unverified,
+        },
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Support::PermissionRequired,
         Err(_) => Support::Unsupported,
     }

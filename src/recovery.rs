@@ -126,11 +126,24 @@ pub trait HealthCheck {
     fn healthy(&self, device: &Device) -> bool;
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct Evidence {
+    pub command_succeeded: Option<bool>,
+    pub reenumerated: bool,
+    pub companion_reconnected: bool,
+    pub final_speed: Option<Speed>,
+    pub stable_samples: usize,
+    pub urb_activity: bool,
+    pub fault_recurred: Option<bool>,
+    pub vbus_confirmed: Option<bool>,
+}
+
 #[derive(Default)]
 pub struct Recovery {
     attempts: BTreeMap<String, (u32, Duration)>,
     shared_cooldown: BTreeMap<String, Duration>,
     minimum_cooldown: Duration,
+    pub evidence: Evidence,
 }
 
 impl Recovery {
@@ -146,6 +159,7 @@ impl Recovery {
         backend: &mut dyn Backend,
         request: Request<'_>,
     ) -> Result<Outcome, Error> {
+        self.evidence = Evidence::default();
         let Request {
             device,
             plan,
@@ -210,13 +224,16 @@ impl Recovery {
         }
         *tries += 1;
         *next = now.saturating_add(Duration::from_secs(2 << *tries).max(self.minimum_cooldown));
-        backend.recover(current, plan.action)?;
+        let command = backend.recover(current, plan.action);
+        self.evidence.command_succeeded = Some(command.is_ok());
+        command?;
         let outcome = verify(
             backend,
             current,
             expected.or(current.speed),
             plan.action,
             health,
+            &mut self.evidence,
         )?;
         if self.minimum_cooldown.is_zero()
             && matches!(outcome, Outcome::UsbVerified | Outcome::ApplicationVerified)
@@ -233,16 +250,34 @@ fn verify(
     expected: Option<Speed>,
     action: Action,
     health: Option<&dyn HealthCheck>,
+    evidence: &mut Evidence,
 ) -> Result<Outcome, Error> {
     let mut previous: Option<Device> = None;
     let mut activity = false;
     let mut stable_samples = 0;
+    let mut absent = false;
+    let link_upgrade = current
+        .speed
+        .zip(expected)
+        .is_some_and(|(a, b)| a < b && b >= Speed::Super);
+    if action == Action::PowerCycle {
+        evidence.vbus_confirmed = Some(backend.power_loss_confirmed());
+    }
     for _ in 0..12 {
         backend.verification_pause(Duration::from_millis(250));
         let after = backend.snapshot()?;
         let observed = after
             .iter()
             .find(|d| same_physical_device(current, d, &after));
+        absent |= observed.is_none() && !after.iter().any(|d| d.path == current.path);
+        if let Some(d) = observed {
+            evidence.reenumerated |= absent
+                || d.bus != current.bus
+                || d.address != current.address
+                || d.path != current.path;
+            evidence.companion_reconnected |= current.companion.as_deref() == Some(&d.path);
+        }
+        evidence.final_speed = observed.and_then(|d| d.speed);
         let eligible = observed.filter(|d| {
             d.speed.is_some()
                 && expected.is_none_or(|speed| d.speed.is_some_and(|actual| actual >= speed))
@@ -277,7 +312,20 @@ fn verify(
                 increased
             };
             stable_samples = if stable { stable_samples + 1 } else { 1 };
-            if stable_samples >= 3 && activity {
+            evidence.urb_activity = activity;
+            evidence.stable_samples = stable_samples;
+            if stable_samples >= 3
+                && activity
+                && (!link_upgrade
+                    || (evidence.reenumerated
+                        && (current.companion.is_none() || evidence.companion_reconnected)))
+            {
+                evidence.fault_recurred = backend
+                    .communication_fault(d, Duration::from_millis(500))
+                    .ok();
+                if evidence.fault_recurred == Some(true) {
+                    return Ok(Outcome::PartiallyRecovered);
+                }
                 if action == Action::PowerCycle && !backend.power_loss_confirmed() {
                     return Ok(Outcome::Unverified);
                 }
@@ -290,6 +338,8 @@ fn verify(
         } else {
             activity = false;
             stable_samples = 0;
+            evidence.stable_samples = 0;
+            evidence.urb_activity = false;
         }
         previous = eligible.cloned();
     }

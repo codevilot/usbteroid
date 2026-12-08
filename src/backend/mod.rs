@@ -75,6 +75,14 @@ pub trait Backend {
     fn snapshot(&self) -> Result<Vec<Device>, Error>;
     fn capabilities(&self, device: Option<&Device>) -> Capabilities;
 
+    fn sample_payload(&self, _device: &Device) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
+    fn controller_kind(&self, _device: &Device) -> Option<&'static str> {
+        None
+    }
+
     fn trace_formats(&self) -> Vec<TraceFormat> {
         Vec::new()
     }

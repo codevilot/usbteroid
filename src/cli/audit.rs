@@ -33,6 +33,10 @@ pub(super) fn record(
     storage::write(&record.to_string())
 }
 
+pub(super) fn experiment(record: &serde_json::Value) -> io::Result<()> {
+    storage::write(&record.to_string())
+}
+
 pub(super) use storage::read;
 
 #[cfg(not(all(target_os = "linux", feature = "linux-native")))]

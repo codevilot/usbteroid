@@ -33,7 +33,7 @@ Use `--device 2-1.1` to select a physical port path. An explicit link target use
 
 ### Recovery
 
-`heal` previews a plan. Native recovery includes scoped UVC device reset and interface rebind. Actual changes require a named device and `--approve-isolated`. `auto --device <PATH> --dry-run` evaluates Linux usbmon evidence and link history. Native port reset and physical power cycling remain pending. See [recovery policy](docs/recovery.md) for prerequisites and verification.
+`heal` previews a plan. Native recovery includes scoped UVC device reset and interface rebind. Actual changes require a named device and `--approve-isolated`. `auto --device <PATH> --dry-run` evaluates Linux usbmon evidence and link history. The manual `test` command offers an experimental Linux companion-port power cycle on a dedicated hub. Non-power port reset is unsupported. Physical power loss and SuperSpeed recovery remain unverified. See [recovery policy](docs/recovery.md) for prerequisites and verification.
 
 ## Development
 

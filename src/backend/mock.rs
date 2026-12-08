@@ -48,6 +48,8 @@ pub struct Mock {
     pub port: bool,
     pub power: bool,
     pub reset: bool,
+    pub reset_retrains: bool,
+    pub fault_recurs: bool,
     pub rebind: bool,
     pub vbus_confirmed: bool,
     pub permitted: bool,
@@ -64,6 +66,8 @@ impl Default for Mock {
             port: true,
             power: true,
             reset: true,
+            reset_retrains: false,
+            fault_recurs: false,
             rebind: true,
             vbus_confirmed: true,
             permitted: true,
@@ -163,6 +167,13 @@ impl Backend for Mock {
         Ok(changed)
     }
 
+    fn communication_fault(&self, device: &Device, _: Duration) -> Result<bool, Error> {
+        Ok(self
+            .nodes
+            .get(&device.path)
+            .is_some_and(|node| node.communication_errors >= 3))
+    }
+
     fn verification_pause(&mut self, duration: Duration) {
         self.clock.sleep(duration);
         if let Some(node) = self
@@ -210,8 +221,10 @@ impl Backend for Mock {
             self.set_state(path, State::Failed);
             return Err(io::Error::other("simulated physical fault").into());
         }
-        node.communication_errors = 0;
-        if matches!(action, Action::PortReset | Action::PowerCycle) {
+        node.communication_errors = if self.fault_recurs { 3 } else { 0 };
+        if matches!(action, Action::PortReset | Action::PowerCycle)
+            || (action == Action::DeviceReset && self.reset_retrains)
+        {
             node.device.speed = Some(node.target_speed);
             node.device.address = node.device.address.saturating_add(1);
             if node.move_to_companion
