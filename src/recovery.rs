@@ -211,7 +211,13 @@ impl Recovery {
         *tries += 1;
         *next = now.saturating_add(Duration::from_secs(2 << *tries).max(self.minimum_cooldown));
         backend.recover(current, plan.action)?;
-        let outcome = verify(backend, current, expected, plan.action, health)?;
+        let outcome = verify(
+            backend,
+            current,
+            expected.or(current.speed),
+            plan.action,
+            health,
+        )?;
         if self.minimum_cooldown.is_zero()
             && matches!(outcome, Outcome::UsbVerified | Outcome::ApplicationVerified)
         {

@@ -223,6 +223,7 @@ impl Backend for Linux {
                 }
             },
             device_reset: match device {
+                _ if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) => Unsupported,
                 Some(d) if d.protected || d.identity().is_none() => Unsafe,
                 Some(d) => match usb_access(d) {
                     Ok(_) => Supported,

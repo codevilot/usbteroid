@@ -230,7 +230,7 @@ impl Backend for Mock {
                 node.device.path = peer;
             }
         }
-        node.device.urb_count = Some(node.device.urb_count.unwrap_or_default().saturating_add(1));
+        node.device.urb_count = node.device.urb_count.map(|count| count.saturating_add(1));
         let next_path = node.device.path.clone();
         self.nodes.insert(next_path.clone(), node);
         self.set_state(&next_path, State::Connected);

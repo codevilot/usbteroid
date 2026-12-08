@@ -78,15 +78,19 @@ mod storage {
         unsafe { libc::geteuid() }
     }
 
-    fn validate(path: &Path) -> io::Result<()> {
-        let meta = fs::symlink_metadata(path)?;
+    fn open_directory(path: &Path) -> io::Result<File> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = dir.metadata()?;
         if !meta.is_dir() || meta.uid() != owner() || meta.mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "audit directory must be private",
             ));
         }
-        Ok(())
+        Ok(dir)
     }
 
     fn open(path: &Path, append: bool) -> io::Result<File> {
@@ -114,7 +118,12 @@ mod storage {
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        validate(&dir)?;
+        write_at(&dir, record)
+    }
+
+    fn write_at(dir: &Path, record: &str) -> io::Result<()> {
+        let anchored = open_directory(dir)?;
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", anchored.as_raw_fd()));
         let lock = open(&dir.join("lock"), true)?;
         // Hold the descriptor until the append and any rotation are finished.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
@@ -130,11 +139,12 @@ mod storage {
     }
 
     pub fn read() -> io::Result<Option<Vec<serde_json::Value>>> {
-        let dir = match directory().and_then(|dir| validate(&dir).map(|()| dir)) {
+        let anchored = match directory().and_then(|dir| open_directory(&dir)) {
             Ok(dir) => dir,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", anchored.as_raw_fd()));
         let mut events = Vec::new();
         for filename in ["recovery.jsonl.1", "recovery.jsonl"] {
             let file = match open(&dir.join(filename), false) {
@@ -149,5 +159,31 @@ mod storage {
             }
         }
         Ok(Some(events))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn rotates_and_refuses_symlinked_logs() -> io::Result<()> {
+            let path = std::env::temp_dir().join(format!("usbteroid-audit-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(path.clone());
+            let active = path.join("recovery.jsonl");
+            let previous = path.join("recovery.jsonl.1");
+            open(&active, true)?.set_len(LIMIT - 1)?;
+            write_at(&path, "{}")?;
+            assert_eq!(fs::read_to_string(&active)?, "{}\n");
+            assert_eq!(fs::metadata(&previous)?.len(), LIMIT - 1);
+            fs::remove_file(&active)?;
+            std::os::unix::fs::symlink(&previous, &active)?;
+            assert!(write_at(&path, "{}").is_err());
+            Ok(())
+        }
     }
 }
