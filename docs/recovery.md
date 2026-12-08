@@ -1,15 +1,22 @@
 # Recovery
 
-Ordinary commands and `heal --dry-run` are read-only. The Linux reset path requires explicit selection, a unique serial identity, video-only UVC interfaces, writable usbfs, and independent evidence of a persistent communication fault supplied by the operator.
-
-Preview on an isolated test device using its actual path:
+`heal` and `auto --dry-run` preview plans. A Linux mutation requires a selected, uniquely identifiable video-only UVC device and `--approve-isolated`. For a manually confirmed persistent communication fault, preview and then approve the target in a dedicated test environment:
 
 ```sh
 usbteroid heal --device 2-1.1 --communication-fault --dry-run
+usbteroid heal --device 2-1.1 --communication-fault --apply --approve-isolated
 ```
 
-Use `--apply` with the same target and fault confirmation only after inspecting the plan and putting the device and dependent applications in a safe state. Linux rechecks identity and protection after opening and locking the device descriptor. Device reset can interrupt streaming. Link recovery requires evidence of the expected link speed. An ioctl acknowledgement alone is insufficient.
+Add `--rebind` to both commands to select Linux interface driver rebind. The rebind path uses the UVC driver's sysfs `unbind` and `bind` controls and attempts to restore the original bindings if unbinding fails partway. It checks that the same sysfs attachment is still present before each change. Device reset uses usbfs and Linux rechecks target identity and protection before the ioctl.
 
-Core has a process-wide recovery lock and a per-path circuit breaker with three consecutive attempts and exponential cooldown. It checks identity, topology, existing drivers, expected speed, and increasing URB activity after the action. An optional library health check reports application success separately. A missing or insufficient post-action snapshot reports unverified. A synchronous ioctl deadline and timed post-action observation are pending.
+## Automatic policy
 
-Port reset and power cycling are exercised by the Mock backend. Native port reset, power cycle, driver rebind, hub reset, controller reset, automatic action scheduling, and durable recovery audit logs are pending. Standard USB hub port power requests need verified companion scope and separate VBUS testing on physical hardware.
+`auto --device 2-1.1 --dry-run` evaluates one selected target. Use `--approve-isolated` to permit the automatic engine to act in an approved isolated setup. It requires a unique identity, bound drivers, observable URB activity, at least three seconds of attachment stability and five seconds of persistent fault evidence. Native communication evidence comes from successive bounded usbmon samples of protocol, timeout or overflow errors. The backend suppresses individual recovery when the same sample implicates a sibling. These observations provide an action threshold and are insufficient to attribute a physical cause.
+
+Automatic attempts have a 30-second minimum cooldown and a three-attempt budget per path per process. A fallback-specific plan requires observed SuperSpeed history and a credible path. Linux currently reports native non-power port reset as unsupported. If a port `disable` attribute is present, power switching is unverified. Verified per-port switching, companion scope and physical VBUS measurement remain pending. Shared Hub and Controller recovery are disabled.
+
+## Verification and audit
+
+The engine observes up to 12 snapshots at 250 ms intervals. It checks identity, topology, driver reattachment, expected speed and URB activity. A verified result requires three consistent snapshots and observed activity. Re-enumeration starts a fresh activity baseline on the new address. Missing activity can produce a partially recovered result. Virtual power cycling also requires separate VBUS confirmation. A library health check can verify application recovery separately. The observation window starts after the synchronous kernel request returns.
+
+Attempt records go to `$XDG_STATE_HOME/usbteroid/recovery.jsonl` or `~/.local/state/usbteroid/recovery.jsonl`. One rotated file is retained and each file is bounded to 256 KiB. The records omit serials, product names and paths. `usbteroid logs --json` includes recorded attempt and verified-recovery counts.

@@ -1,4 +1,6 @@
 mod descriptors;
+mod probe;
+mod rebind;
 mod uevent;
 pub mod usbmon;
 
@@ -10,7 +12,10 @@ use crate::{
 use std::{
     ffi::CString,
     fs, io,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -99,11 +104,12 @@ fn device(path: &Path) -> Option<Device> {
     let companion = fs::canonicalize(path).ok().and_then(|canonical| {
         let parent = canonical.parent()?;
         let port = name.rsplit(['-', '.']).next()?;
-        let peer = fs::canonicalize(parent.join(format!(
-            "{parent_name}:1.0/{parent_name}-port{port}/peer",
-            parent_name = parent.file_name()?.to_str()?
-        )))
-        .ok()?;
+        let hub = parent.file_name()?.to_str()?;
+        let interface = hub
+            .strip_prefix("usb")
+            .map_or_else(|| hub.to_owned(), |bus| format!("{bus}-0"));
+        let peer =
+            fs::canonicalize(parent.join(format!("{interface}:1.0/{hub}-port{port}/peer"))).ok()?;
         let peer_port = peer.file_name()?.to_str()?;
         let (hub, port) = peer_port.rsplit_once("-port")?;
         Some(if let Some(bus) = hub.strip_prefix("usb") {
@@ -160,18 +166,14 @@ fn usb_path(device: &Device) -> String {
 }
 
 fn usb_access(device: &Device) -> io::Result<()> {
-    let path = CString::new(usb_path(device)).map_err(io::Error::other)?;
+    path_access(Path::new(&usb_path(device)), libc::R_OK | libc::W_OK)
+}
+
+fn path_access(path: &Path, mode: libc::c_int) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     // Checking access without opening usbfs avoids waking a suspended device.
     // The NUL-terminated path remains valid throughout faccessat.
-    if unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            libc::R_OK | libc::W_OK,
-            libc::AT_EACCESS,
-        )
-    } < 0
-    {
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -183,6 +185,14 @@ fn open_usb(device: &Device) -> io::Result<fs::File> {
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(usb_path(device))
+}
+
+fn lock(file: &fs::File) -> io::Result<()> {
+    // Closing the owned descriptor releases this advisory cross-process lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Backend for Linux {
@@ -213,7 +223,7 @@ impl Backend for Linux {
                 }
             },
             device_reset: match device {
-                Some(d) if d.protected => Unsupported,
+                Some(d) if d.protected || d.identity().is_none() => Unsafe,
                 Some(d) => match usb_access(d) {
                     Ok(_) => Supported,
                     Err(e) if e.kind() == io::ErrorKind::PermissionDenied => PermissionRequired,
@@ -221,8 +231,10 @@ impl Backend for Linux {
                 },
                 None => Unknown,
             },
+            driver_rebind: rebind::support(device),
+            hub_recovery: Unsafe,
             port_reset: Unsupported,
-            power_cycle: Unsupported,
+            power_cycle: probe::port_power(&self.root, device),
             urb_counter: if device.is_some_and(|d| d.urb_count.is_some()) {
                 Supported
             } else {
@@ -231,7 +243,7 @@ impl Backend for Linux {
             usbmon: usbmon::support(),
             kernel_log: Unsupported,
             ftrace: Unsupported,
-            xhci_trace: Unsupported,
+            xhci_trace: probe::xhci_formats(),
         }
     }
 
@@ -259,15 +271,51 @@ impl Backend for Linux {
         Ok(true)
     }
 
+    fn communication_fault(&self, device: &Device, duration: Duration) -> Result<bool, Error> {
+        if usbmon::support() != Support::Supported {
+            return Ok(false);
+        }
+        let (capture, _, truncated) = usbmon::capture(duration)?;
+        if truncated || capture.address_limit_reached {
+            return Ok(false);
+        }
+        let after = self.snapshot()?;
+        let stable = after.iter().any(|d| {
+            d.speed == device.speed
+                && d.path == device.path
+                && d.bus == device.bus
+                && d.address == device.address
+                && !d.protected
+                && same_physical_device(device, d, &after)
+        });
+        let stats = capture.finish();
+        let has_fault = |d: &Device| {
+            stats
+                .get(&(d.bus, d.address))
+                .is_some_and(probe::communication_fault)
+        };
+        let shared_fault = after.iter().any(|d| {
+            d.path != device.path && d.parent.is_some() && d.parent == device.parent && has_fault(d)
+        });
+        Ok(stable && has_fault(device) && !shared_fault)
+    }
+
     fn recover(&mut self, target: &Device, action: Action) -> Result<(), Error> {
-        if action != Action::DeviceReset || target.protected {
+        if target.protected {
+            return Err(Error::Unsupported("protected USB device"));
+        }
+        if action == Action::DriverRebind {
+            return rebind::run(self, target);
+        }
+        if action != Action::DeviceReset
+            || !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+        {
             return Err(Error::Unsupported("native recovery action"));
         }
+        let attachment = fs::File::open(self.root.join(&target.path))?;
+        lock(&attachment)?;
         let file = open_usb(target)?;
-        // flock uses a borrowed descriptor. Closing it releases this cross-process lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+        lock(&file)?;
         let snapshot = self.snapshot()?;
         if !snapshot.iter().any(|d| {
             !d.protected

@@ -32,3 +32,13 @@ fn manual_fault_confirmation_requires_a_device() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&output.stderr).contains("required arguments"));
 }
+
+#[test]
+fn native_apply_requires_explicit_isolation_approval() {
+    let output = Command::new(env!("CARGO_BIN_EXE_usbteroid"))
+        .args(["heal", "--apply", "--device", "usbteroid-test-nonexistent"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--approve-isolated"));
+}

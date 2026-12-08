@@ -33,7 +33,7 @@ Use `--device 2-1.1` to select a physical port path. An explicit link target use
 
 ### Recovery
 
-`heal` previews a plan. Native reset requires a selected video-only UVC device, a unique serial-backed identity, usbfs permission, an operator-confirmed communication fault, and `--apply`. `auto` currently observes native events while native automatic recovery awaits a verified fault source. The virtual backend exercises port recovery and power cycling. See [recovery policy](docs/recovery.md) for the verification requirements.
+`heal` previews a plan. Native recovery includes scoped UVC device reset and interface rebind. Actual changes require a named device and `--approve-isolated`. `auto --device <PATH> --dry-run` evaluates Linux usbmon evidence and link history. Native port reset and physical power cycling remain pending. See [recovery policy](docs/recovery.md) for prerequisites and verification.
 
 ## Development
 

@@ -48,9 +48,12 @@ pub struct Mock {
     pub port: bool,
     pub power: bool,
     pub reset: bool,
+    pub rebind: bool,
+    pub vbus_confirmed: bool,
     pub permitted: bool,
     pub transitions: VecDeque<(String, State)>,
     changed: bool,
+    verification_traffic: Option<String>,
 }
 
 impl Default for Mock {
@@ -61,9 +64,12 @@ impl Default for Mock {
             port: true,
             power: true,
             reset: true,
+            rebind: true,
+            vbus_confirmed: true,
             permitted: true,
             transitions: VecDeque::new(),
             changed: false,
+            verification_traffic: None,
         }
     }
 }
@@ -137,6 +143,8 @@ impl Backend for Mock {
             discovery: Supported,
             events: Supported,
             device_reset: support(self.reset),
+            driver_rebind: support(self.rebind),
+            hub_recovery: Unsupported,
             port_reset: support(self.port),
             power_cycle: support(self.power),
             urb_counter: Supported,
@@ -155,10 +163,26 @@ impl Backend for Mock {
         Ok(changed)
     }
 
+    fn verification_pause(&mut self, duration: Duration) {
+        self.clock.sleep(duration);
+        if let Some(node) = self
+            .verification_traffic
+            .as_ref()
+            .and_then(|path| self.nodes.get_mut(path))
+        {
+            node.device.urb_count = node.device.urb_count.map(|count| count.saturating_add(1));
+        }
+    }
+
+    fn power_loss_confirmed(&self) -> bool {
+        self.vbus_confirmed
+    }
+
     fn recover(&mut self, device: &Device, action: Action) -> Result<(), Error> {
         let caps = self.capabilities(Some(device));
         let support = match action {
             Action::DeviceReset => caps.device_reset,
+            Action::DriverRebind => caps.driver_rebind,
             Action::PortReset => caps.port_reset,
             Action::PowerCycle => caps.power_cycle,
             _ => Support::Unsupported,
@@ -187,7 +211,7 @@ impl Backend for Mock {
             return Err(io::Error::other("simulated physical fault").into());
         }
         node.communication_errors = 0;
-        if action != Action::DeviceReset {
+        if matches!(action, Action::PortReset | Action::PowerCycle) {
             node.device.speed = Some(node.target_speed);
             node.device.address = node.device.address.saturating_add(1);
             if node.move_to_companion
@@ -210,6 +234,7 @@ impl Backend for Mock {
         let next_path = node.device.path.clone();
         self.nodes.insert(next_path.clone(), node);
         self.set_state(&next_path, State::Connected);
+        self.verification_traffic = Some(next_path);
         Ok(())
     }
 }

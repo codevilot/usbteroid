@@ -58,8 +58,16 @@ pub fn plan(
         } else {
             return observe("no verified link recovery available");
         }
-    } else if communication_fault && caps.device_reset == Support::Supported {
+    } else if communication_fault
+        && assessment.status != Status::Degraded
+        && caps.device_reset == Support::Supported
+    {
         Action::DeviceReset
+    } else if communication_fault
+        && assessment.status != Status::Degraded
+        && caps.driver_rebind == Support::Supported
+    {
+        Action::DriverRebind
     } else {
         return observe("insufficient evidence or capability for recovery");
     };
@@ -108,6 +116,10 @@ pub enum Outcome {
     ApplicationVerified,
     ApplicationFailed,
     Unverified,
+    PartiallyRecovered,
+    Failed,
+    Unsupported,
+    Unsafe,
 }
 
 pub trait HealthCheck {
@@ -118,9 +130,17 @@ pub trait HealthCheck {
 pub struct Recovery {
     attempts: BTreeMap<String, (u32, Duration)>,
     shared_cooldown: BTreeMap<String, Duration>,
+    minimum_cooldown: Duration,
 }
 
 impl Recovery {
+    pub fn automatic() -> Self {
+        Self {
+            minimum_cooldown: Duration::from_secs(30),
+            ..Self::default()
+        }
+    }
+
     pub fn execute(
         &mut self,
         backend: &mut dyn Backend,
@@ -167,7 +187,7 @@ impl Recovery {
             .ok_or(Error::TargetChanged)?;
         if !matches!(
             plan.action,
-            Action::DeviceReset | Action::PortReset | Action::PowerCycle
+            Action::DeviceReset | Action::DriverRebind | Action::PortReset | Action::PowerCycle
         ) || plan.impact != [current.path.clone()]
         {
             return Err(Error::Unsupported("unverified recovery scope"));
@@ -189,38 +209,89 @@ impl Recovery {
                 .insert(parent.clone(), now.saturating_add(Duration::from_secs(4)));
         }
         *tries += 1;
-        *next = now.saturating_add(Duration::from_secs(2 << *tries));
+        *next = now.saturating_add(Duration::from_secs(2 << *tries).max(self.minimum_cooldown));
         backend.recover(current, plan.action)?;
-        let after = backend.snapshot()?;
-        let Some(observed) = after
-            .iter()
-            .find(|d| same_physical_device(current, d, &after))
-        else {
-            return Ok(Outcome::Unverified);
-        };
-        if expected.is_some_and(|speed| observed.speed.is_none_or(|actual| actual < speed))
-            || observed.speed.is_none()
-            || current
-                .drivers
-                .iter()
-                .any(|driver| !observed.drivers.contains(driver))
-            || ancestors(observed, &after)
-                .last()
-                .is_none_or(|hub| hub.path != observed.root)
-            || !matches!(current.urb_count.zip(observed.urb_count), Some((before, after)) if after > before)
+        let outcome = verify(backend, current, expected, plan.action, health)?;
+        if self.minimum_cooldown.is_zero()
+            && matches!(outcome, Outcome::UsbVerified | Outcome::ApplicationVerified)
         {
-            return Ok(Outcome::Unverified);
-        }
-        let outcome = match health {
-            Some(check) if check.healthy(observed) => Outcome::ApplicationVerified,
-            Some(_) => Outcome::ApplicationFailed,
-            None => Outcome::UsbVerified,
-        };
-        if outcome != Outcome::ApplicationFailed {
             *tries = 0;
         }
         Ok(outcome)
     }
+}
+
+fn verify(
+    backend: &mut dyn Backend,
+    current: &Device,
+    expected: Option<Speed>,
+    action: Action,
+    health: Option<&dyn HealthCheck>,
+) -> Result<Outcome, Error> {
+    let mut previous: Option<Device> = None;
+    let mut activity = false;
+    let mut stable_samples = 0;
+    for _ in 0..12 {
+        backend.verification_pause(Duration::from_millis(250));
+        let after = backend.snapshot()?;
+        let observed = after
+            .iter()
+            .find(|d| same_physical_device(current, d, &after));
+        let eligible = observed.filter(|d| {
+            d.speed.is_some()
+                && expected.is_none_or(|speed| d.speed.is_some_and(|actual| actual >= speed))
+                && current
+                    .drivers
+                    .iter()
+                    .all(|driver| d.drivers.contains(driver))
+                && ancestors(d, &after)
+                    .last()
+                    .is_some_and(|hub| hub.path == d.root)
+        });
+        if let Some(d) = eligible {
+            let stable = previous.as_ref().is_some_and(|p| {
+                p.path == d.path
+                    && p.address == d.address
+                    && p.bus == d.bus
+                    && p.speed == d.speed
+                    && p.drivers == d.drivers
+            });
+            let baseline = if stable {
+                previous.as_ref()
+            } else {
+                Some(current)
+            };
+            let increased = baseline
+                .filter(|p| p.path == d.path && p.bus == d.bus && p.address == d.address)
+                .and_then(|p| p.urb_count.zip(d.urb_count))
+                .is_some_and(|(a, b)| b > a);
+            activity = if stable {
+                activity || increased
+            } else {
+                increased
+            };
+            stable_samples = if stable { stable_samples + 1 } else { 1 };
+            if stable_samples >= 3 && activity {
+                if action == Action::PowerCycle && !backend.power_loss_confirmed() {
+                    return Ok(Outcome::Unverified);
+                }
+                return Ok(match health {
+                    Some(check) if check.healthy(d) => Outcome::ApplicationVerified,
+                    Some(_) => Outcome::ApplicationFailed,
+                    None => Outcome::UsbVerified,
+                });
+            }
+        } else {
+            activity = false;
+            stable_samples = 0;
+        }
+        previous = eligible.cloned();
+    }
+    Ok(if stable_samples >= 3 {
+        Outcome::PartiallyRecovered
+    } else {
+        Outcome::Unverified
+    })
 }
 
 pub struct Request<'a> {

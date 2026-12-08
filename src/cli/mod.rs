@@ -1,3 +1,4 @@
+mod audit;
 mod service;
 #[cfg(all(target_os = "linux", feature = "linux-native"))]
 mod telemetry;
@@ -31,6 +32,9 @@ struct Args {
     device: Option<String>,
     #[arg(long, global = true)]
     dry_run: bool,
+    /// Confirm the named USB target is in an isolated, approved test environment.
+    #[arg(long, global = true, requires = "device")]
+    approve_isolated: bool,
     /// Total observation time in seconds for watch, auto, and bandwidth.
     #[arg(long, global = true)]
     timeout: Option<u64>,
@@ -56,6 +60,9 @@ enum Command {
         /// Confirm a persistent communication fault on the selected device.
         #[arg(long, requires = "device")]
         communication_fault: bool,
+        /// Select interface driver rebind for the confirmed communication fault.
+        #[arg(long, requires = "communication_fault")]
+        rebind: bool,
     },
     Auto,
     Bandwidth {
@@ -95,6 +102,13 @@ fn selected(args: &Args, device: &Device) -> bool {
 
 pub fn run() -> Result {
     let args = Args::parse();
+    if matches!(args.command, Some(Command::Heal { apply: true, .. }))
+        && !args.dry_run
+        && !args.approve_isolated
+    {
+        return Err("heal --apply requires --device and --approve-isolated".into());
+    }
+
     match &args.command {
         Some(Command::Simulate { scenario, seed }) => {
             let single = [scenario.as_str()];
@@ -158,6 +172,8 @@ fn native(args: &Args) -> Result {
                 discovery: No,
                 events: No,
                 device_reset: No,
+                driver_rebind: No,
+                hub_recovery: No,
                 port_reset: No,
                 power_cycle: No,
                 urb_counter: No,
@@ -182,7 +198,26 @@ fn execute(args: &Args, backend: &mut dyn Backend) -> Result {
         };
     }
     if matches!(args.command, Some(Command::Logs)) {
-        return service::logs(args.json, args.device.as_deref());
+        return match audit::read()? {
+            Some(_) if args.device.is_some() => service::logs(args.json, args.device.as_deref()),
+            Some(events) if args.json => {
+                let recovered = events
+                    .iter()
+                    .filter(|event| event["result"] == "recovered")
+                    .count();
+                emit(
+                    "recovery_logs",
+                    serde_json::json!({"attempts": events.len(), "recovered": recovered, "events": events}),
+                )
+            }
+            Some(events) => {
+                for event in events {
+                    println!("{event}");
+                }
+                Ok(())
+            }
+            None => service::logs(args.json, args.device.as_deref()),
+        };
     }
     let snapshot = backend.snapshot()?;
     let devices: Vec<_> = snapshot
@@ -288,6 +323,8 @@ fn report(
             ..
         })
     );
+    let rebind = matches!(args.command, Some(Command::Heal { rebind: true, .. }));
+    let mut failed = false;
     let mut engine = recovery::Recovery::default();
     let doctor = matches!(args.command, Some(Command::Doctor));
     let mut rows = Vec::new();
@@ -303,33 +340,56 @@ fn report(
         if assessment.status == Status::Degraded {
             affected.push(device);
         }
-        let plan = healing.then(|| {
-            recovery::plan(
+        let plan = (healing || doctor).then(|| {
+            let mut plan = recovery::plan(
                 backend,
                 device,
                 snapshot,
                 &assessment,
                 args.device.is_some(),
                 communication_fault,
-            )
+            );
+            if rebind && plan.action == recovery::Action::DeviceReset {
+                if backend.capabilities(Some(device)).driver_rebind
+                    == usbteroid::backend::Support::Supported
+                {
+                    plan.action = recovery::Action::DriverRebind;
+                } else {
+                    plan = recovery::Plan {
+                        action: recovery::Action::Observe,
+                        impact: vec![],
+                        reason: "interface driver rebind unavailable",
+                    };
+                }
+            }
+            plan
         });
         let outcome = if let Some(plan) = &plan
             && (apply || args.dry_run)
         {
-            Some(engine.execute(
+            Some(apply_plan(
+                args,
                 backend,
-                recovery::Request {
-                    device,
-                    plan,
-                    expected: assessment.expected,
-                    now: Duration::ZERO,
-                    dry_run: args.dry_run,
-                    health: None,
-                },
+                &mut engine,
+                device,
+                plan,
+                assessment.expected,
+                Duration::ZERO,
+                !apply || args.dry_run,
             )?)
         } else {
             None
         };
+        failed |= apply
+            && !args.dry_run
+            && matches!(
+                outcome,
+                Some(
+                    recovery::Outcome::Failed
+                        | recovery::Outcome::Unsafe
+                        | recovery::Outcome::Unsupported
+                )
+            );
         let caps = (doctor || args.verbose).then(|| backend.capabilities(Some(device)));
         if !args.quiet && !args.json {
             let status = format!("{:?}", assessment.status).to_uppercase();
@@ -357,8 +417,13 @@ fn report(
             }
             if let Some(caps) = &caps {
                 println!(
-                    "  confidence {:?}, device reset {:?}, port reset {:?}, power cycle {:?}",
-                    assessment.confidence, caps.device_reset, caps.port_reset, caps.power_cycle
+                    "  confidence {:?}, device reset {:?}, driver rebind {:?}, port reset {:?}, power cycle {:?}, hub recovery {:?}",
+                    assessment.confidence,
+                    caps.device_reset,
+                    caps.driver_rebind,
+                    caps.port_reset,
+                    caps.power_cycle,
+                    caps.hub_recovery
                 );
             }
         }
@@ -382,10 +447,76 @@ fn report(
             );
         }
     }
+    if failed {
+        return Err("applied recovery failed; see the recovery outcome".into());
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_plan(
+    args: &Args,
+    backend: &mut dyn Backend,
+    engine: &mut recovery::Recovery,
+    device: &Device,
+    plan: &recovery::Plan,
+    expected: Option<Speed>,
+    now: Duration,
+    dry_run: bool,
+) -> Result<recovery::Outcome> {
+    use recovery::{Action, Outcome, Request};
+    let start = Instant::now();
+    let result = engine.execute(
+        backend,
+        Request {
+            device,
+            plan,
+            expected,
+            now,
+            dry_run,
+            health: None,
+        },
+    );
+    if !dry_run
+        && plan.action != Action::Observe
+        && !matches!(
+            result,
+            Ok(Outcome::Busy | Outcome::CoolingDown | Outcome::CircuitOpen)
+        )
+        && let Err(error) = audit::record(device, expected, plan.action, &result, start.elapsed())
+        && !args.quiet
+    {
+        eprintln!("usbteroid: recovery audit write failed: {error}");
+    }
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            if !args.quiet {
+                eprintln!("usbteroid: recovery failed: {error}");
+            }
+            Ok(match error {
+                usbteroid::backend::Error::Unsupported(_) => Outcome::Unsupported,
+                usbteroid::backend::Error::TargetChanged => Outcome::Unsafe,
+                _ => Outcome::Failed,
+            })
+        }
+    }
+}
+
 fn watch(args: &Args, backend: &mut dyn Backend, snapshot: Vec<Device>) -> Result {
+    let automatic = matches!(args.command, Some(Command::Auto)) && args.device.is_some();
+    let mut automation = usbteroid::automatic::Automatic::default();
+    let mut engine = recovery::Recovery::automatic();
+    let approved_device = if automatic && args.approve_isolated && !args.dry_run {
+        let device = snapshot.iter().find(|device| {
+            selected(args, device)
+                && !device.protected
+                && usbteroid::model::same_physical_device(device, device, &snapshot)
+        });
+        Some(device.cloned().ok_or("automatic recovery requires the approved device to be present and uniquely identifiable at startup")?)
+    } else {
+        None
+    };
     let mut monitor = Monitor::default();
     let start = Instant::now();
     let mut snapshot = snapshot;
@@ -417,13 +548,80 @@ fn watch(args: &Args, backend: &mut dyn Backend, snapshot: Vec<Device>) -> Resul
                 );
             }
         }
+        if automatic {
+            if let Some(device) = snapshot.iter().find(|d| selected(args, d) && !d.protected) {
+                let history = monitor.best_speed(device, &snapshot);
+                let assessment = assess(device, &snapshot, history, args.expected);
+                let budget = args.timeout.map_or(Duration::from_secs(1), |seconds| {
+                    Duration::from_secs(seconds)
+                        .saturating_sub(start.elapsed())
+                        .min(Duration::from_secs(1))
+                });
+                let fault = if budget.is_zero() || assessment.status == Status::Degraded {
+                    false
+                } else {
+                    match backend.communication_fault(device, budget) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            if !args.quiet {
+                                eprintln!("usbteroid: communication sampling failed: {error}");
+                            }
+                            false
+                        }
+                    }
+                };
+                if let Some(plan) = automation.evaluate(
+                    backend,
+                    device,
+                    &snapshot,
+                    usbteroid::automatic::Signals {
+                        assessment: &assessment,
+                        history,
+                        communication_fault: fault,
+                        now: start.elapsed(),
+                    },
+                ) {
+                    let outcome = apply_plan(
+                        args,
+                        backend,
+                        &mut engine,
+                        device,
+                        &plan,
+                        assessment.expected,
+                        start.elapsed(),
+                        approved_device.as_ref().is_none_or(|approved| {
+                            !usbteroid::model::same_physical_device(approved, device, &snapshot)
+                        }),
+                    )?;
+                    if args.json {
+                        emit(
+                            "automatic_recovery",
+                            serde_json::json!({"path": device.path, "plan": plan, "outcome": outcome}),
+                        )?;
+                    } else if !args.quiet {
+                        println!(
+                            "{:?} {}  {}  {:?}",
+                            plan.action, device.path, plan.reason, outcome
+                        );
+                    }
+                }
+            } else {
+                automation = usbteroid::automatic::Automatic::default();
+            }
+        }
         let remaining = args
             .timeout
             .map(|s| Duration::from_secs(s).saturating_sub(start.elapsed()));
         if remaining == Some(Duration::ZERO) {
             return Ok(());
         }
-        if backend.wait(remaining.unwrap_or(Duration::from_secs(3600)))? {
+        let wait = remaining.unwrap_or(Duration::from_secs(3600));
+        if backend.wait(if automatic {
+            wait.min(Duration::from_secs(1))
+        } else {
+            wait
+        })? || automatic
+        {
             snapshot = backend.snapshot()?;
         } else if remaining.is_some() {
             return Ok(());

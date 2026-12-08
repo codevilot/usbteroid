@@ -1,4 +1,5 @@
 //! USB inventory, diagnostics, and conservative recovery planning.
+pub mod automatic;
 pub mod backend;
 pub mod diagnostics;
 pub mod model;

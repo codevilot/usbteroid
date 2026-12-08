@@ -27,3 +27,8 @@ One macOS ARM64 release run with Rust 1.91.1 measured the following virtual time
 A Linux ARM64 container with two virtual root hubs reported 2,380 KiB RSS and peak RSS during a quiet watch session. CPU usage was below the measurement resolution over five idle seconds at 100 CPU ticks per second. This measurement does not establish the 0.1% target on physical hardware.
 
 Example optimized builds from development verification measured 1,355,176 bytes for Linux x86_64 glibc, 1,118,936 bytes for Linux ARM64 glibc, 1,173,000 bytes for Linux ARM64 static musl, and 905,504 bytes for macOS ARM64 Core/Mock. Build sizes may vary by toolchain, target and revision.
+
+
+## Phase 2 hardware validation
+
+Use a dedicated Ubuntu 24.04 machine with local console access before moving to Jetson. Record inventory and capabilities with `usbteroid doctor --json`, then capture the attach sequence with `usbteroid watch --json`. Preview any action with `heal --dry-run` or `auto --dry-run`. The [recovery guide](recovery.md) documents approval of a single isolated target. Preserve independently measured speed, driver state and application traffic alongside the redacted recovery audit. Physical VBUS, SuperSpeed retraining, Jetson, RealSense and ZED results remain unmeasured.
