@@ -17,6 +17,7 @@ fn usbmon_summarizes_matched_and_unmatched_completions() {
     assert_eq!(row.completions, 2);
     assert_eq!(row.payload_bytes, 256);
     assert_eq!(row.errors, 1);
+    assert_eq!(row.error_codes.get("EPROTO"), Some(&1));
     assert_eq!(row.p99_latency_us, Some(20));
     assert_eq!(row.latency_samples, 1);
 }

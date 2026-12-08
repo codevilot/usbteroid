@@ -3,12 +3,15 @@ use std::collections::BTreeMap;
 
 const MAX_PENDING: usize = 8192;
 const MAX_LATENCIES: usize = 4096;
+const MAX_TOTAL_LATENCIES: usize = 65536;
+const MAX_ADDRESSES: usize = 2048;
 type Address = (u16, u16);
 
 #[derive(Debug, Default, Serialize)]
 pub struct TransferStats {
     pub completions: u64,
     pub errors: u64,
+    pub error_codes: BTreeMap<&'static str, u64>,
     pub payload_bytes: u64,
     pub mean_latency_us: Option<f64>,
     pub p95_latency_us: Option<u32>,
@@ -28,6 +31,8 @@ pub struct Usbmon {
     pending: BTreeMap<(Address, String), u32>,
     samples: BTreeMap<Address, Samples>,
     pub pending_limit_reached: bool,
+    pub address_limit_reached: bool,
+    latency_count: usize,
 }
 
 impl Usbmon {
@@ -67,6 +72,10 @@ impl Usbmon {
                 let (Ok(code), Ok(length)) = (code.parse::<i32>(), length.parse::<u64>()) else {
                     return;
                 };
+                if self.samples.len() >= MAX_ADDRESSES && !self.samples.contains_key(&address) {
+                    self.address_limit_reached = true;
+                    return;
+                }
                 let samples = self.samples.entry(address).or_default();
                 samples.stats.completions += 1;
                 if code == 0 && kind == "C" {
@@ -74,10 +83,18 @@ impl Usbmon {
                         samples.stats.payload_bytes.saturating_add(length);
                 } else {
                     samples.stats.errors += 1;
+                    *samples
+                        .stats
+                        .error_codes
+                        .entry(error_label(code))
+                        .or_default() += 1;
                 }
                 if let Some(start) = start {
-                    if samples.latencies.len() < MAX_LATENCIES {
+                    if samples.latencies.len() < MAX_LATENCIES
+                        && self.latency_count < MAX_TOTAL_LATENCIES
+                    {
                         samples.latencies.push(time.wrapping_sub(start));
+                        self.latency_count += 1;
                     } else {
                         samples.stats.latency_sample_limit_reached = true;
                     }
@@ -104,5 +121,17 @@ impl Usbmon {
                 (address, samples.stats)
             })
             .collect()
+    }
+}
+
+fn error_label(code: i32) -> &'static str {
+    match code {
+        -71 => "EPROTO",
+        -32 => "EPIPE",
+        -75 => "EOVERFLOW",
+        -110 => "ETIMEDOUT",
+        -28 => "ENOSPC",
+        -19 => "ENODEV",
+        _ => "OTHER",
     }
 }
