@@ -7,6 +7,7 @@ pub struct Assessment {
     pub current: Option<Speed>,
     pub device_max: Option<Speed>,
     pub path_limit: Option<Speed>,
+    pub companion_path_limit: Option<Speed>,
     pub expected: Option<Speed>,
     pub confidence: Confidence,
     pub status: Status,
@@ -41,9 +42,10 @@ pub fn assess(
         .last()
         .is_some_and(|hub| hub.path == device.root && hub.parent.is_none())
         && chain.iter().all(|hub| hub.speed.is_some());
+    let companion_path_limit = companion_limit(device, snapshot);
     let target = configured.or_else(|| history.max(device.advertised));
     let expected = target
-        .zip(path_limit)
+        .zip(path_limit.max(companion_path_limit))
         .map(|(target, path)| target.min(path));
     // The USB 2 companion of an otherwise SuperSpeed path can mask a fallback.
     // Without a proven companion mapping, report a suspicion and keep recovery disabled.
@@ -51,7 +53,9 @@ pub fn assess(
         (Some(target), Some(current), Some(limit)) if target >= Speed::Super && current < Speed::Super && limit < Speed::Super);
     let confidence = if expected.is_none() {
         Confidence::Unknown
-    } else if fallback || !complete {
+    } else if (fallback && companion_path_limit.is_none_or(|speed| speed < Speed::Super))
+        || !complete
+    {
         Confidence::Low
     } else if configured.is_some() {
         Confidence::Confirmed
@@ -75,11 +79,38 @@ pub fn assess(
         current: device.speed,
         device_max: device.advertised,
         path_limit,
+        companion_path_limit,
         expected,
         confidence,
         status,
         suspected_fallback: fallback,
     }
+}
+
+fn companion_limit(device: &Device, snapshot: &[Device]) -> Option<Speed> {
+    let peer = device.companion.as_deref()?;
+    let controller = device.controller.as_deref()?;
+    if snapshot.iter().any(|d| d.path == peer) {
+        return None;
+    }
+    let (bus, _) = peer.split_once('-')?;
+    let root = format!("usb{bus}");
+    let parent = peer
+        .rsplit_once('.')
+        .map_or(root.as_str(), |(parent, _)| parent);
+    let hub = snapshot.iter().find(|d| {
+        d.path == parent && d.class == 9 && d.controller.as_deref() == Some(controller)
+    })?;
+    let chain = ancestors(hub, snapshot);
+    let last = chain.last().copied().unwrap_or(hub);
+    if last.path != root || last.parent.is_some() {
+        return None;
+    }
+    let mut limit = hub.speed?;
+    for upstream in chain {
+        limit = limit.min(upstream.speed?);
+    }
+    Some(limit)
 }
 
 #[derive(Debug, Serialize)]

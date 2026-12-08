@@ -172,6 +172,23 @@ pub fn run(name: &str, seed: u64) -> Result<Scenario, Error> {
                 .status
                     == Status::Degraded,
             ));
+            let mut node = backend.nodes.remove(path).ok_or(Error::TargetChanged)?;
+            node.device.path = "1-1.1".into();
+            node.device.parent = Some("1-1".into());
+            node.device.root = "usb1".into();
+            node.device.bus = 1;
+            node.device.companion = Some(path.into());
+            node.move_to_companion = true;
+            backend.nodes.insert("1-1.1".into(), node);
+            checks.push((
+                "same-device recovery verifies a companion path and new address",
+                attempt_on(&mut backend, &mut recovery, false, "1-1.1")?
+                    == (Action::PortReset, Outcome::UsbVerified)
+                    && backend
+                        .nodes
+                        .get(path)
+                        .is_some_and(|node| node.device.address == 4),
+            ));
         }
         "disconnect" => {
             for _ in 0..2 {
