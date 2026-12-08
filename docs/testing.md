@@ -32,3 +32,6 @@ Example optimized builds from development verification measured 1,355,176 bytes 
 ## Phase 2 hardware validation
 
 Use a dedicated Ubuntu 24.04 machine with local console access before moving to Jetson. Record inventory and capabilities with `usbteroid doctor --json`, then capture the attach sequence with `usbteroid watch --json`. Preview any action with `heal --dry-run` or `auto --dry-run`. The [recovery guide](recovery.md) documents approval of a single isolated target. Preserve independently measured speed, driver state and application traffic alongside the redacted recovery audit. Physical VBUS, SuperSpeed retraining, Jetson, RealSense and ZED results remain unmeasured.
+
+
+A Phase 2 Linux ARM64 glibc development build measured 1,250,008 bytes. A quiet watch with virtual root hubs used 2,468 KiB RSS and recorded 0 CPU ticks in a five-second sample. The macOS ARM64 benchmark measured 1.498 ms for assessment and planning across 1,000 virtual devices and 3.133 ms to update the monitor. These are development samples. Hardware attach latency and recovery duration, retries and success rates remain unmeasured.

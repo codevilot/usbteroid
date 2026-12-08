@@ -65,9 +65,19 @@ impl Capabilities {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TraceFormat {
+    pub event: &'static str,
+    pub fields: Vec<String>,
+}
+
 pub trait Backend {
     fn snapshot(&self) -> Result<Vec<Device>, Error>;
     fn capabilities(&self, device: Option<&Device>) -> Capabilities;
+
+    fn trace_formats(&self) -> Vec<TraceFormat> {
+        Vec::new()
+    }
 
     fn wait(&mut self, _timeout: Duration) -> Result<bool, Error> {
         Err(Error::Unsupported("device events"))

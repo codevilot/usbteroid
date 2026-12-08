@@ -20,3 +20,6 @@ Automatic attempts have a 30-second minimum cooldown and a three-attempt budget 
 The engine observes up to 12 snapshots at 250 ms intervals. It checks identity, topology, driver reattachment, expected speed and URB activity. A verified result requires three consistent snapshots and observed activity. Re-enumeration starts a fresh activity baseline on the new address. Missing activity can produce a partially recovered result. Virtual power cycling also requires separate VBUS confirmation. A library health check can verify application recovery separately. The observation window starts after the synchronous kernel request returns.
 
 Attempt records go to `$XDG_STATE_HOME/usbteroid/recovery.jsonl` or `~/.local/state/usbteroid/recovery.jsonl`. One rotated file is retained and each file is bounded to 256 KiB. The records omit serials, product names and paths. `usbteroid logs --json` includes recorded attempt and verified-recovery counts.
+
+
+`doctor` checks the available xHCI tracepoint format files and reports field names. Live xHCI capture and correlation are pending. Tracepoint discovery leaves trace settings intact.

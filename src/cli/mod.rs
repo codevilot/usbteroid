@@ -432,12 +432,20 @@ fn report(
         }
     }
     let shared = common_paths(&affected, snapshot);
+    let trace_formats = if doctor {
+        backend.trace_formats()
+    } else {
+        Vec::new()
+    };
     if args.json {
         emit(
             if healing { "recovery_plan" } else { "health" },
-            serde_json::json!({"devices": rows, "shared_paths": shared}),
+            serde_json::json!({"devices": rows, "shared_paths": shared, "xhci_trace_formats": trace_formats}),
         )?;
     } else if !args.quiet {
+        for format in trace_formats {
+            println!("xHCI {} fields {}", format.event, format.fields.join(", "));
+        }
         for path in shared {
             println!(
                 "Shared upstream {:?} {:?}  {}",

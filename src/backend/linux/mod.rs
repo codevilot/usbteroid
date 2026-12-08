@@ -17,12 +17,14 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 pub struct Linux {
     root: PathBuf,
     events: Option<uevent::Socket>,
+    trace: OnceLock<(Support, Vec<crate::backend::TraceFormat>)>,
 }
 
 impl Default for Linux {
@@ -30,6 +32,7 @@ impl Default for Linux {
         Self {
             root: "/sys/bus/usb/devices".into(),
             events: None,
+            trace: OnceLock::new(),
         }
     }
 }
@@ -244,8 +247,12 @@ impl Backend for Linux {
             usbmon: usbmon::support(),
             kernel_log: Unsupported,
             ftrace: Unsupported,
-            xhci_trace: probe::xhci_formats(),
+            xhci_trace: self.trace.get_or_init(probe::xhci_formats).0,
         }
+    }
+
+    fn trace_formats(&self) -> Vec<crate::backend::TraceFormat> {
+        self.trace.get_or_init(probe::xhci_formats).1.clone()
     }
 
     fn wait(&mut self, timeout: Duration) -> Result<bool, Error> {
@@ -377,6 +384,7 @@ mod tests {
         let devices = Linux {
             root: fixture,
             events: None,
+            trace: OnceLock::new(),
         }
         .snapshot()?;
         let target = devices
