@@ -1,0 +1,13 @@
+{
+  "name": "usbteroid",
+  "version": "0.1.0",
+  "description": "Lightweight, self-healing USB infrastructure.",
+  "repository": "github:codevilot/usbteroid",
+  "license": "MIT OR Apache-2.0",
+  "bin": {"usbteroid": "usbteroid.cjs"},
+  "files": ["usbteroid.cjs", "LICENSE-MIT", "LICENSE-APACHE", "README.md"],
+  "optionalDependencies": {
+    "usbteroid-linux-x64": "0.1.0",
+    "usbteroid-linux-arm64": "0.1.0"
+  }
+}

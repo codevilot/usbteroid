@@ -1,0 +1,15 @@
+# Testing
+
+Use `cargo test --all-features` for policy and simulator checks. The Linux test opens a netlink subscription and reads sysfs. Linux CI also exercises the public read-only CLI. Run `usbteroid simulate all` and `usbteroid simulate random --seed 7` to exercise deterministic transitions. Simulated link changes and VBUS behavior describe the model.
+
+## Isolated Linux guest
+
+With a disposable Linux VM booted with Dummy HCD, mounted ConfigFS, USB Gadget ConfigFS support, and an available dummy UDC, run `sudo scripts/test-dummy-hcd.sh target/release/usbteroid` from the VM. It skips if these facilities are absent and does not load modules. The script tests UDC attachment, discovery, topology and netlink removal using a synthetic gadget. The native reset ioctl is outside this test's scope.
+
+## Physical hardware
+
+Start with an isolated test device and collect a baseline with `usbteroid doctor --json` and `usbteroid tree`. Run `usbteroid watch --json` while reproducing a 480 Mbps attachment on a cable and path known to support SuperSpeed. Compare with deliberate USB 2-only and 5 Gbps paths. Use `usbteroid heal --dry-run` to record the proposed action. For a device and conditions eligible for the native device reset, follow [the recovery procedure](recovery.md) and log link speed, reset outcome, elapsed time and independent application data. Repeat the experiment and record the number of attempts and verified recoveries. Use an isolated physical setup for VBUS, EMI, SuperSpeed PHY, and Jetson controller tests.
+
+## Performance
+
+`cargo bench --bench core` measures virtual fixture creation, inventory cloning, combined assessment and decision, and monitor update. Benchmark values are host-specific. Targets are under 0.1% idle CPU, under 1% typical monitoring CPU, at most 15 MB RSS, at most 10 MB release binary, 100 ms attachment detection and 1 s fallback detection. Measure native CPU and RSS with an idle process and representative hotplug workload. Measure netlink-to-output latency separately from connection stabilization. Physical throughput, idle CPU and long-running stability remain to be measured.

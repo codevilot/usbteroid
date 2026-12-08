@@ -1,0 +1,15 @@
+[Unit]
+Description=USBteroid USB monitor
+After=systemd-udevd.service
+
+[Service]
+ExecStart=/usr/bin/usbteroid watch --json
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

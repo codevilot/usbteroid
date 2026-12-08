@@ -1,0 +1,36 @@
+[package]
+name = "usbteroid"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Lightweight, self-healing USB infrastructure."
+repository = "https://github.com/codevilot/usbteroid"
+homepage = "https://github.com/codevilot/usbteroid"
+documentation = "https://docs.rs/usbteroid"
+license = "MIT OR Apache-2.0"
+keywords = ["usb", "linux", "diagnostics", "recovery"]
+categories = ["command-line-utilities", "hardware-support"]
+readme = "README.md"
+include = ["src/**", "tests/**", "benches/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE-*", "packaging/systemd/*"]
+
+[features]
+default = ["linux-native"]
+linux-native = ["dep:libc"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[[bench]]
+name = "core"
+harness = false

@@ -1,0 +1,32 @@
+name: Publish npm packages
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Approved published GitHub release version without v
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    environment: npm
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --global 'npm@^11.5.1'
+      - run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = false
+          gh release download "v$VERSION" -D dist
+          (cd dist && sha256sum -c usbteroid-linux-x86_64.sha256 && sha256sum -c usbteroid-linux-aarch64.sha256)
+          scripts/stage-npm.sh "$VERSION" dist npm-dist
+          for name in usbteroid-linux-x64 usbteroid-linux-arm64 usbteroid; do
+            (cd "npm-dist/$name" && npm publish --access public)
+          done
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,108 @@
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+const MAX_PENDING: usize = 8192;
+const MAX_LATENCIES: usize = 4096;
+type Address = (u16, u16);
+
+#[derive(Debug, Default, Serialize)]
+pub struct TransferStats {
+    pub completions: u64,
+    pub errors: u64,
+    pub payload_bytes: u64,
+    pub mean_latency_us: Option<f64>,
+    pub p95_latency_us: Option<u32>,
+    pub p99_latency_us: Option<u32>,
+    pub latency_samples: usize,
+    pub latency_sample_limit_reached: bool,
+}
+
+#[derive(Default)]
+struct Samples {
+    stats: TransferStats,
+    latencies: Vec<u32>,
+}
+
+#[derive(Default)]
+pub struct Usbmon {
+    pending: BTreeMap<(Address, String), u32>,
+    samples: BTreeMap<Address, Samples>,
+    pub pending_limit_reached: bool,
+}
+
+impl Usbmon {
+    /// Parse one Linux usbmon text record. Count bulk and interrupt completions only.
+    pub fn record(&mut self, line: &str) {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(id), Some(time), Some(kind), Some(pipe)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return;
+        };
+        let mut pipe = pipe.split(':');
+        if !matches!(pipe.next(), Some("Bi" | "Bo" | "Ii" | "Io")) {
+            return;
+        }
+        let Some(bus) = pipe.next().and_then(|value| value.parse().ok()) else {
+            return;
+        };
+        let Some(address) = pipe.next().and_then(|value| value.parse().ok()) else {
+            return;
+        };
+        let Ok(time) = time.parse::<u32>() else {
+            return;
+        };
+        let address = (bus, address);
+        let key = (address, id.to_owned());
+        match kind {
+            "S" if self.pending.len() < MAX_PENDING => {
+                self.pending.insert(key, time);
+            }
+            "S" => self.pending_limit_reached = true,
+            "C" | "E" => {
+                let start = self.pending.remove(&key);
+                let (Some(code), Some(length)) = (fields.next(), fields.next()) else {
+                    return;
+                };
+                let (Ok(code), Ok(length)) = (code.parse::<i32>(), length.parse::<u64>()) else {
+                    return;
+                };
+                let samples = self.samples.entry(address).or_default();
+                samples.stats.completions += 1;
+                if code == 0 && kind == "C" {
+                    samples.stats.payload_bytes =
+                        samples.stats.payload_bytes.saturating_add(length);
+                } else {
+                    samples.stats.errors += 1;
+                }
+                if let Some(start) = start {
+                    if samples.latencies.len() < MAX_LATENCIES {
+                        samples.latencies.push(time.wrapping_sub(start));
+                    } else {
+                        samples.stats.latency_sample_limit_reached = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn finish(self) -> BTreeMap<Address, TransferStats> {
+        self.samples
+            .into_iter()
+            .map(|(address, mut samples)| {
+                let values = &mut samples.latencies;
+                values.sort_unstable();
+                let count = values.len();
+                samples.stats.latency_samples = count;
+                if count > 0 {
+                    let sum = values.iter().map(|&value| u64::from(value)).sum::<u64>();
+                    samples.stats.mean_latency_us = Some(sum as f64 / count as f64);
+                    samples.stats.p95_latency_us = Some(values[(count * 95).div_ceil(100) - 1]);
+                    samples.stats.p99_latency_us = Some(values[(count * 99).div_ceil(100) - 1]);
+                }
+                (address, samples.stats)
+            })
+            .collect()
+    }
+}
