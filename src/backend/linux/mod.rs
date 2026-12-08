@@ -8,6 +8,7 @@ use crate::{
     recovery::Action,
 };
 use std::{
+    ffi::CString,
     fs, io,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
@@ -154,15 +155,34 @@ fn device(path: &Path) -> Option<Device> {
     })
 }
 
+fn usb_path(device: &Device) -> String {
+    format!("/dev/bus/usb/{:03}/{:03}", device.bus, device.address)
+}
+
+fn usb_access(device: &Device) -> io::Result<()> {
+    let path = CString::new(usb_path(device)).map_err(io::Error::other)?;
+    // Checking access without opening usbfs avoids waking a suspended device.
+    // The NUL-terminated path remains valid throughout faccessat.
+    if unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::R_OK | libc::W_OK,
+            libc::AT_EACCESS,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn open_usb(device: &Device) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(format!(
-            "/dev/bus/usb/{:03}/{:03}",
-            device.bus, device.address
-        ))
+        .open(usb_path(device))
 }
 
 impl Backend for Linux {
@@ -194,7 +214,7 @@ impl Backend for Linux {
             },
             device_reset: match device {
                 Some(d) if d.protected => Unsupported,
-                Some(d) => match open_usb(d) {
+                Some(d) => match usb_access(d) {
                     Ok(_) => Supported,
                     Err(e) if e.kind() == io::ErrorKind::PermissionDenied => PermissionRequired,
                     Err(_) => Unknown,
