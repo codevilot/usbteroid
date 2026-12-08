@@ -88,15 +88,16 @@ pub fn fixture(count: usize) -> Mock {
     backend
 }
 
-fn attempt(
+fn attempt_on(
     backend: &mut Mock,
     recovery: &mut Recovery,
     fault: bool,
+    path: &str,
 ) -> Result<(Action, Outcome), Error> {
     let snapshot = backend.snapshot()?;
     let device = snapshot
         .iter()
-        .find(|d| d.path == "2-1.1")
+        .find(|d| d.path == path)
         .ok_or(Error::TargetChanged)?;
     let assessment = assess(device, &snapshot, None, Some(Speed::Super));
     let plan = recovery::plan(backend, device, &snapshot, &assessment, true, fault);
@@ -113,6 +114,14 @@ fn attempt(
         },
     )?;
     Ok((plan.action, outcome))
+}
+
+fn attempt(
+    backend: &mut Mock,
+    recovery: &mut Recovery,
+    fault: bool,
+) -> Result<(Action, Outcome), Error> {
+    attempt_on(backend, recovery, fault, "2-1.1")
 }
 
 pub fn run(name: &str, seed: u64) -> Result<Scenario, Error> {
@@ -199,10 +208,9 @@ pub fn run(name: &str, seed: u64) -> Result<Scenario, Error> {
             ));
             checks.push((
                 "duplicate recovery suppressed",
-                attempt(&mut backend, &mut recovery, false)?.1 == Outcome::UsbVerified && {
-                    backend.fallback(path);
-                    attempt(&mut backend, &mut recovery, false)?.1 == Outcome::CoolingDown
-                },
+                attempt(&mut backend, &mut recovery, false)?.1 == Outcome::UsbVerified
+                    && attempt_on(&mut backend, &mut recovery, false, "2-1.2")?.1
+                        == Outcome::CoolingDown,
             ));
         }
         "protocol-error" | "unsupported-recovery" => {

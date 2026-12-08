@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 keywords = ["usb", "linux", "diagnostics", "recovery"]
 categories = ["command-line-utilities", "hardware-support"]
 readme = "README.md"
-include = ["src/**", "tests/**", "benches/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE-*", "packaging/systemd/*"]
+include = ["src/**", "tests/**", "benches/**", "Cargo.toml", "Cargo.lock", "README.md", "docs/**", "LICENSE-*", "packaging/systemd/*"]
 
 [features]
 default = ["linux-native"]

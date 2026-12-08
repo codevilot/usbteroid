@@ -13,3 +13,12 @@ Start with an isolated test device and collect a baseline with `usbteroid doctor
 ## Performance
 
 `cargo bench --bench core` measures virtual fixture creation, inventory cloning, combined assessment and decision, and monitor update. Benchmark values are host-specific. Targets are under 0.1% idle CPU, under 1% typical monitoring CPU, at most 15 MB RSS, at most 10 MB release binary, 100 ms attachment detection and 1 s fallback detection. Measure native CPU and RSS with an idle process and representative hotplug workload. Measure netlink-to-output latency separately from connection stabilization. Physical throughput, idle CPU and long-running stability remain to be measured.
+
+One macOS ARM64 release run with Rust 1.91.1 measured the following virtual times in microseconds. Each row includes four synthetic topology nodes in addition to the device count.
+
+| Devices | Fixture | Snapshot | Assessment and plan | Monitor update |
+|---:|---:|---:|---:|---:|
+| 1 | 61 | 5 | 1 | 21 |
+| 10 | 22 | 11 | 3 | 41 |
+| 100 | 141 | 50 | 34 | 230 |
+| 1000 | 1355 | 401 | 988 | 2456 |

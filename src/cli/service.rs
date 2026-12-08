@@ -65,3 +65,52 @@ pub(super) fn run(command: &Command, dry_run: bool, json: bool) -> super::Result
     }
     Ok(())
 }
+
+pub(super) fn logs(json: bool, device: Option<&str>) -> super::Result {
+    let output = cfg!(target_os = "linux")
+        .then(|| {
+            std::process::Command::new("journalctl")
+                .args([
+                    "--unit=usbteroid.service",
+                    "--lines=256",
+                    "--output=cat",
+                    "--no-pager",
+                    "--quiet",
+                ])
+                .output()
+        })
+        .and_then(std::result::Result::ok)
+        .filter(|output| output.status.success());
+    let events: Vec<serde_json::Value> = output
+        .iter()
+        .flat_map(|output| {
+            output
+                .stdout
+                .split(|&byte| byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+                .filter(|event| {
+                    event["schema_version"] == 1
+                        && event["type"] == "event"
+                        && device.is_none_or(|path| event["data"]["event"]["path"] == path)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if json {
+        super::emit(
+            "logs",
+            serde_json::json!({"source": "systemd-journal", "available": output.is_some(), "events": events}),
+        )
+    } else {
+        if output.is_none() {
+            println!("Systemd journal unavailable. Watch emits session events.");
+        } else if events.is_empty() {
+            println!("No USBteroid service events found.");
+        } else {
+            for event in events {
+                println!("{}", event["data"]["event"]);
+            }
+        }
+        Ok(())
+    }
+}

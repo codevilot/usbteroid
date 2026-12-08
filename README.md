@@ -45,7 +45,7 @@ cargo build --release
 cargo bench --bench core
 ```
 
-The benchmark measures virtual workloads at 1, 10, 100, and 1000 devices. See [testing](docs/testing.md) for measurement scope and isolated Linux and physical-device procedures. See [architecture](docs/architecture.md) for the backend contract and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance.
+The benchmark measures virtual workloads at 1, 10, 100, and 1000 devices. See [testing](docs/testing.md) for measurement scope and isolated Linux and physical-device procedures. See [architecture](docs/architecture.md) for the backend contract, [development phases](docs/development.md) for the current verification record, and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance.
 
 ## License
 

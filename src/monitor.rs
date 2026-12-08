@@ -19,6 +19,7 @@ pub struct Event {
     pub path: String,
     pub kind: EventKind,
     pub previous_speed: Option<Speed>,
+    pub prior_peak_speed: Option<Speed>,
     pub speed: Option<Speed>,
 }
 
@@ -47,9 +48,14 @@ impl Monitor {
                     path: old.path.clone(),
                     kind: EventKind::Disconnected,
                     previous_speed: old.speed,
+                    prior_peak_speed: None,
                     speed: None,
                 });
             }
+        }
+        let mut counts = BTreeMap::new();
+        for id in snapshot.values().filter_map(Device::identity) {
+            *counts.entry(id).or_insert(0usize) += 1;
         }
         for new in snapshot.values() {
             let old = self
@@ -61,11 +67,20 @@ impl Monitor {
                 Some(old) if old.speed != new.speed => EventKind::SpeedChanged,
                 _ => continue,
             };
+            let prior_peak_speed = if new.identity().and_then(|id| counts.get(&id)) == Some(&1) {
+                self.history_candidates(new)
+                    .filter(|(old, _)| old.tracks(new))
+                    .map(|(_, speed)| *speed)
+                    .max()
+            } else {
+                None
+            };
             changes.push(Event {
                 elapsed_ms,
                 path: new.path.clone(),
                 kind,
                 previous_speed: old.and_then(|d| d.speed),
+                prior_peak_speed,
                 speed: new.speed,
             });
             if changes
@@ -85,13 +100,10 @@ impl Monitor {
                     path: new.path.clone(),
                     kind: EventKind::Unstable,
                     previous_speed: None,
+                    prior_peak_speed,
                     speed: new.speed,
                 });
             }
-        }
-        let mut counts = BTreeMap::new();
-        for id in snapshot.values().filter_map(Device::identity) {
-            *counts.entry(id).or_insert(0usize) += 1;
         }
         self.history.retain(|_, (d, _)| {
             d.identity()

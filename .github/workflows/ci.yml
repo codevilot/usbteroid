@@ -23,6 +23,7 @@ jobs:
       - run: cargo run --locked --release -- simulate all
       - if: runner.os == 'Linux'
         run: |
+          wc -c target/release/usbteroid
           target/release/usbteroid --json
           target/release/usbteroid tree
           target/release/usbteroid doctor

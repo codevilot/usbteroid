@@ -134,8 +134,11 @@ pub fn run() -> Result {
 #[cfg(all(target_os = "linux", feature = "linux-native"))]
 fn native(args: &Args) -> Result {
     let mut backend = usbteroid::backend::linux::Linux::default();
-    if matches!(args.command, Some(Command::Watch | Command::Auto)) {
-        backend.subscribe()?;
+    if matches!(args.command, Some(Command::Watch | Command::Auto))
+        && let Err(error) = backend.subscribe()
+        && !args.quiet
+    {
+        eprintln!("usbteroid: netlink unavailable ({error}); sampling sysfs every 2 seconds");
     }
     execute(args, &mut backend)
 }
@@ -179,15 +182,7 @@ fn execute(args: &Args, backend: &mut dyn Backend) -> Result {
         };
     }
     if matches!(args.command, Some(Command::Logs)) {
-        return if args.json {
-            emit(
-                "logs",
-                serde_json::json!({"persistent": false, "events": []}),
-            )
-        } else {
-            println!("Persistent history is unavailable. Watch emits session events.");
-            Ok(())
-        };
+        return service::logs(args.json, args.device.as_deref());
     }
     let snapshot = backend.snapshot()?;
     let devices: Vec<_> = snapshot
@@ -231,20 +226,35 @@ fn tree(args: &Args, snapshot: &[Device], devices: &[&Device]) -> Result {
     if args.json {
         return emit("topology", devices);
     }
-    for device in devices {
-        let depth = usbteroid::diagnostics::ancestors(device, snapshot).len();
-        if depth == 0 {
-            println!(
-                "Controller {}",
-                device.controller.as_deref().unwrap_or("unknown")
-            );
+    let mut paths: Vec<_> = devices
+        .iter()
+        .map(|&device| {
+            let mut chain = usbteroid::diagnostics::ancestors(device, snapshot);
+            chain.reverse();
+            chain.push(device);
+            (device.controller.as_deref(), chain, device)
+        })
+        .collect();
+    paths.sort_by(|(left, left_chain, _), (right, right_chain, _)| {
+        left.cmp(right).then_with(|| {
+            left_chain
+                .iter()
+                .map(|d| &d.path)
+                .cmp(right_chain.iter().map(|d| &d.path))
+        })
+    });
+    let mut previous = None;
+    for (controller, chain, device) in paths {
+        if previous != Some(controller) {
+            println!("Controller {}", controller.unwrap_or("unknown"));
+            previous = Some(controller);
         }
         println!(
             "{:indent$}{}  {}",
             "",
             device.path,
             label(device),
-            indent = 2 * (depth + 1)
+            indent = 2 * chain.len()
         );
     }
     Ok(())
@@ -391,14 +401,7 @@ fn watch(args: &Args, backend: &mut dyn Backend, snapshot: Vec<Device>) -> Resul
             let assessment = snapshot
                 .iter()
                 .find(|d| d.path == event.path)
-                .map(|device| {
-                    assess(
-                        device,
-                        &snapshot,
-                        monitor.best_speed(device, &snapshot),
-                        args.expected,
-                    )
-                });
+                .map(|device| assess(device, &snapshot, event.prior_peak_speed, args.expected));
             if args.json {
                 emit(
                     "event",

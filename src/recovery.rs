@@ -117,6 +117,7 @@ pub trait HealthCheck {
 #[derive(Default)]
 pub struct Recovery {
     attempts: BTreeMap<String, (u32, Duration)>,
+    shared_cooldown: BTreeMap<String, Duration>,
 }
 
 impl Recovery {
@@ -173,6 +174,19 @@ impl Recovery {
         }
         if companion_occupied(current, &before, plan.action) {
             return Err(Error::TargetChanged);
+        }
+        if matches!(plan.action, Action::PortReset | Action::PowerCycle)
+            && let Some(parent) = &current.parent
+        {
+            self.shared_cooldown.retain(|_, deadline| now < *deadline);
+            if self.shared_cooldown.contains_key(parent) {
+                return Ok(Outcome::CoolingDown);
+            }
+            if self.shared_cooldown.len() >= 1024 {
+                return Ok(Outcome::CircuitOpen);
+            }
+            self.shared_cooldown
+                .insert(parent.clone(), now.saturating_add(Duration::from_secs(4)));
         }
         *tries += 1;
         *next = now.saturating_add(Duration::from_secs(2 << *tries));

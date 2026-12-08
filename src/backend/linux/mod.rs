@@ -1,3 +1,4 @@
+mod descriptors;
 mod uevent;
 pub mod usbmon;
 
@@ -146,7 +147,10 @@ fn device(path: &Path) -> Option<Device> {
         drivers,
         power_state: read(path, "power/runtime_status"),
         urb_count: decimal(path, "urbnum"),
-        advertised: None,
+        advertised: fs::read(path.join("bos_descriptors"))
+            .ok()
+            .as_deref()
+            .and_then(descriptors::advertised_speed),
     })
 }
 
@@ -212,10 +216,11 @@ impl Backend for Linux {
     }
 
     fn wait(&mut self, timeout: Duration) -> Result<bool, Error> {
-        let events = self
-            .events
-            .as_ref()
-            .ok_or(Error::Unsupported("netlink subscription"))?;
+        let Some(events) = &self.events else {
+            let interval = Duration::from_secs(2);
+            std::thread::sleep(timeout.min(interval));
+            return Ok(timeout >= interval);
+        };
         let start = Instant::now();
         if !events.wait(timeout)? {
             return Ok(false);
@@ -259,6 +264,62 @@ impl Backend for Linux {
         if result < 0 {
             return Err(io::Error::last_os_error().into());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::assess;
+
+    #[test]
+    fn reads_virtual_sysfs_inventory_and_flags_fallback() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture =
+            std::env::temp_dir().join(format!("usbteroid-sysfs-test-{}", std::process::id()));
+        fs::create_dir(&fixture)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(fixture.clone());
+        for (path, class, addr, speed) in [("usb1", "09", "1", "480"), ("1-2", "00", "2", "480")] {
+            let device = fixture.join(path);
+            fs::create_dir(&device)?;
+            for (key, value) in [
+                ("busnum", "1"),
+                ("devnum", addr),
+                ("bDeviceClass", class),
+                ("speed", speed),
+                ("idVendor", "1d6b"),
+                ("idProduct", "0104"),
+                ("urbnum", "42"),
+            ] {
+                fs::write(device.join(key), value)?;
+            }
+        }
+        fs::write(
+            fixture.join("1-2/bos_descriptors"),
+            [5, 15, 15, 0, 1, 10, 16, 3, 0, 14, 0, 0, 0, 0, 0],
+        )?;
+        let devices = Linux {
+            root: fixture,
+            events: None,
+        }
+        .snapshot()?;
+        let target = devices
+            .iter()
+            .find(|d| d.path == "1-2")
+            .ok_or(Error::TargetChanged)?;
+        assert_eq!(target.parent.as_deref(), Some("usb1"));
+        assert_eq!(target.speed, Some(Speed::High));
+        assert_eq!(target.advertised, Some(Speed::Super));
+        assert_eq!(target.urb_count, Some(42));
+        assert!(target.protected);
+        assert!(assess(target, &devices, None, None).suspected_fallback);
         Ok(())
     }
 }

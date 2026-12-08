@@ -1,0 +1,24 @@
+name: Virtual Linux USB
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dummy-hcd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - run: cargo build --locked --release
+      - name: Exercise a dummy gadget in the hosted VM
+        run: |
+          if ! modinfo dummy_hcd >/dev/null 2>&1 && ! test -d /sys/module/dummy_hcd; then
+            echo 'SKIP: dummy_hcd unavailable in the hosted kernel'
+            exit 0
+          fi
+          sudo modprobe dummy_hcd
+          sudo modprobe libcomposite
+          if ! mountpoint -q /sys/kernel/config; then
+            sudo mount -t configfs configfs /sys/kernel/config
+          fi
+          sudo scripts/test-dummy-hcd.sh target/release/usbteroid
