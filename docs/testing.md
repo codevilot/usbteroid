@@ -4,7 +4,7 @@ Use `cargo test --all-features` for policy and simulator checks. The Linux test 
 
 ## Isolated Linux guest
 
-With a disposable Linux VM booted with Dummy HCD, mounted ConfigFS, USB Gadget ConfigFS support, and an available dummy UDC, run `sudo scripts/test-dummy-hcd.sh target/release/usbteroid` from the VM. It skips if these facilities are absent and does not load modules. The script tests UDC attachment, discovery, topology and netlink removal using a synthetic gadget. The native reset ioctl is outside this test's scope. The manually dispatched GitHub workflow boots a separate QEMU guest with the generic Ubuntu kernel when the hosted kernel lacks Dummy HCD.
+With a disposable Linux VM booted with Dummy HCD, mounted ConfigFS, USB Gadget ConfigFS support, and an available dummy UDC, run `sudo scripts/test-dummy-hcd.sh target/release/usbteroid` from the VM. It skips if these facilities are absent and does not load modules. The script tests UDC attachment, discovery, topology and netlink removal using a synthetic gadget. The native reset ioctl is outside this test's scope. The manually dispatched GitHub workflow boots a separate QEMU guest with a Debian kernel when the hosted kernel lacks Dummy HCD.
 
 ## Physical hardware
 
