@@ -85,6 +85,11 @@ fn device(path: &Path) -> Option<Device> {
         )
     };
     let class = u8::try_from(hex(path, "bDeviceClass")?).ok()?;
+    let vid = hex(path, "idVendor")?;
+    let pid = hex(path, "idProduct")?;
+    // The D405 uses a composite device descriptor for its UVC interfaces.
+    let supported_video_class =
+        matches!(class, 0 | 14) || (class, vid, pid) == (0xef, 0x8086, 0x0b5b);
     let mut drivers = Vec::new();
     let mut interface_classes = Vec::new();
     let mut video_only = true;
@@ -152,15 +157,15 @@ fn device(path: &Path) -> Option<Device> {
         class,
         usb_release,
         companion,
-        vid: hex(path, "idVendor")?,
-        pid: hex(path, "idProduct")?,
+        vid,
+        pid,
         manufacturer: read(path, "manufacturer"),
         product: read(path, "product"),
         serial: read(path, "serial"),
         speed: read(path, "speed").as_deref().and_then(Speed::parse),
         subclass: hex(path, "bDeviceSubClass").and_then(|c| u8::try_from(c).ok()),
         protocol: hex(path, "bDeviceProtocol").and_then(|c| u8::try_from(c).ok()),
-        protected: !matches!(class, 0 | 14) || !video_only || interface_classes.is_empty(),
+        protected: !supported_video_class || !video_only || interface_classes.is_empty(),
         interface_classes,
         drivers,
         power_state: read(path, "power/runtime_status"),
@@ -433,7 +438,7 @@ mod tests {
             [5, 15, 15, 0, 1, 10, 16, 3, 0, 14, 0, 0, 0, 0, 0],
         )?;
         let devices = Linux {
-            root: fixture,
+            root: fixture.clone(),
             events: None,
             power_target: None,
             trace: OnceLock::new(),
@@ -449,6 +454,23 @@ mod tests {
         assert_eq!(target.urb_count, Some(42));
         assert!(target.protected);
         assert!(assess(target, &devices, None, None).suspected_fallback);
+
+        let path = fixture.join("1-2");
+        let interface = path.join("1-2:1.0");
+        fs::create_dir(&interface)?;
+        fs::write(path.join("bDeviceClass"), "ef")?;
+        fs::write(interface.join("bInterfaceClass"), "0e")?;
+        std::os::unix::fs::symlink("/mock/uvcvideo", interface.join("driver"))?;
+        assert!(device(&path).ok_or(Error::TargetChanged)?.protected);
+
+        fs::write(path.join("idVendor"), "8086")?;
+        fs::write(path.join("idProduct"), "0b5b")?;
+        assert!(!device(&path).ok_or(Error::TargetChanged)?.protected);
+
+        let nonvideo = path.join("1-2:1.1");
+        fs::create_dir(&nonvideo)?;
+        fs::write(nonvideo.join("bInterfaceClass"), "03")?;
+        assert!(device(&path).ok_or(Error::TargetChanged)?.protected);
         Ok(())
     }
 }
