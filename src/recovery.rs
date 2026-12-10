@@ -6,7 +6,7 @@ use crate::{
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
-static RECOVERY_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static RECOVERY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Action {

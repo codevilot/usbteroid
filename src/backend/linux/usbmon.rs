@@ -38,6 +38,17 @@ pub(super) fn support() -> Support {
 }
 
 pub fn capture(duration: Duration) -> io::Result<(Usbmon, Duration, bool)> {
+    capture_samples(duration, Usbmon::record)
+}
+
+pub(super) fn capture_recovery(duration: Duration) -> io::Result<(Usbmon, Duration, bool)> {
+    capture_samples(duration, Usbmon::record_recovery)
+}
+
+fn capture_samples(
+    duration: Duration,
+    record_line: fn(&mut Usbmon, &str),
+) -> io::Result<(Usbmon, Duration, bool)> {
     let mut input = BufReader::new(open()?);
     let mut parser = Usbmon::default();
     let mut record = Vec::with_capacity(256);
@@ -48,7 +59,7 @@ pub fn capture(duration: Duration) -> io::Result<(Usbmon, Duration, bool)> {
             Ok(0) => break,
             Ok(_) => {
                 if let Ok(line) = std::str::from_utf8(&record) {
-                    parser.record(line);
+                    record_line(&mut parser, line);
                 }
                 record.clear();
                 count += 1;

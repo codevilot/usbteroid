@@ -2,6 +2,9 @@ use crate::{
     backend::{Backend, Capabilities, Clock, Error, Support},
     model::{Device, Speed},
     recovery::Action,
+    topology::{
+        Link, Mapping, Port, PortStatus, PowerEvidence, PowerStep, PowerTiming, WarmReset, cycle,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -56,6 +59,10 @@ pub struct Mock {
     pub transitions: VecDeque<(String, State)>,
     changed: bool,
     verification_traffic: Option<String>,
+    pub ports: Vec<Port>,
+    pub power_commands: Vec<&'static str>,
+    pub fail_second_power_off: bool,
+    pub disturbed_neighbor: Option<String>,
 }
 
 impl Default for Mock {
@@ -74,6 +81,10 @@ impl Default for Mock {
             transitions: VecDeque::new(),
             changed: false,
             verification_traffic: None,
+            ports: Vec::new(),
+            power_commands: Vec::new(),
+            fail_second_power_off: false,
+            disturbed_neighbor: None,
         }
     }
 }
@@ -123,6 +134,125 @@ impl Mock {
 }
 
 impl Backend for Mock {
+    fn ports(&self, _: &[Device]) -> Result<Vec<Port>, Error> {
+        Ok(self.ports.clone())
+    }
+
+    fn warm_reset_supported(&self, device: &Device) -> bool {
+        self.port && self.permitted && device.speed.is_some_and(|speed| speed >= Speed::Super)
+    }
+
+    fn warm_reset(&mut self, path: &str, target: Option<&Device>) -> Result<WarmReset, Error> {
+        let status = PortStatus {
+            connected: false,
+            enabled: false,
+            powered: true,
+            link: Some(Link::RxDetect),
+            change: 0,
+        };
+        let before = self
+            .ports
+            .iter()
+            .find(|p| p.path == path)
+            .and_then(|p| p.status)
+            .unwrap_or(status);
+        if let Some(target) = target {
+            self.recover(target, Action::PortReset)?;
+        }
+        let after = if target.is_some() {
+            PortStatus {
+                connected: true,
+                enabled: true,
+                link: Some(Link::U0),
+                change: 0x20,
+                ..before
+            }
+        } else {
+            PortStatus {
+                change: 0x20,
+                ..before
+            }
+        };
+        Ok(WarmReset {
+            before,
+            after: Some(after),
+            completion_observed: true,
+            link_operational: target.is_some(),
+        })
+    }
+
+    fn companion_cycle(
+        &mut self,
+        device: &Device,
+        timing: PowerTiming,
+        evidence: &mut PowerEvidence,
+    ) -> Result<(), Error> {
+        let selected = self
+            .ports
+            .iter()
+            .position(|p| p.path == device.path && p.mapping == Mapping::Verified)
+            .ok_or(Error::Unsupported("unverified mock port"))?;
+        let peer = self
+            .ports
+            .iter()
+            .position(|p| {
+                Some(&p.path) == self.ports[selected].companion.as_ref()
+                    && p.mapping == Mapping::Verified
+                    && p.companion.as_ref() == Some(&device.path)
+            })
+            .ok_or(Error::Unsupported("unverified mock peer"))?;
+        self.power_commands.clear();
+        let mut changed = [false; 2];
+        let operation = cycle(timing.usb3_first, |step| -> Result<(), Error> {
+            let (index, port, powered, label) = match step {
+                PowerStep::Usb2Off => (0, selected, false, "usb2-off"),
+                PowerStep::Usb3Off => (1, peer, false, "usb3-off"),
+                PowerStep::Usb2On => (0, selected, true, "usb2-on"),
+                PowerStep::Usb3On => (1, peer, true, "usb3-on"),
+                PowerStep::Hold => {
+                    evidence.off_observed = true;
+                    self.clock.sleep(timing.off);
+                    if let Some(path) = &self.disturbed_neighbor {
+                        evidence.affected_ports.push(path.clone());
+                        if let Some(node) = self.nodes.get_mut(path) {
+                            node.device.address = node.device.address.saturating_add(1);
+                        }
+                    }
+                    return Ok(());
+                }
+            };
+            if powered && !changed[index] {
+                return Ok(());
+            }
+            self.power_commands.push(label);
+            changed[index] = true;
+            if let Some(status) = &mut self.ports[port].status {
+                status.powered = powered;
+            }
+            if step == PowerStep::Usb3Off && self.fail_second_power_off {
+                return Err(io::Error::other("simulated switch failure").into());
+            }
+            Ok(())
+        });
+        evidence.on_observed = [selected, peer]
+            .into_iter()
+            .all(|port| self.ports[port].status.is_some_and(|status| status.powered));
+        operation?;
+        if !evidence.affected_ports.is_empty() {
+            return Err(Error::Unsupported("neighbor changed during power cycle"));
+        }
+        self.recover(device, Action::PowerCycle)?;
+        self.clock.sleep(timing.settle);
+        Ok(())
+    }
+
+    fn communication_errors(&self, device: &Device, _: Duration) -> Result<Option<u64>, Error> {
+        Ok(self
+            .nodes
+            .get(&device.path)
+            .map(|node| u64::from(node.communication_errors)))
+    }
+
     fn snapshot(&self) -> Result<Vec<Device>, Error> {
         Ok(self
             .nodes

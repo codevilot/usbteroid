@@ -38,6 +38,8 @@ pub(super) fn experiment(record: &serde_json::Value) -> io::Result<()> {
 }
 
 pub(super) use storage::read;
+#[cfg(all(target_os = "linux", feature = "linux-native"))]
+pub(super) use storage::recovery_lock;
 
 #[cfg(not(all(target_os = "linux", feature = "linux-native")))]
 mod storage {
@@ -112,6 +114,25 @@ mod storage {
                 io::ErrorKind::PermissionDenied,
                 "audit file must be private",
             ));
+        }
+        Ok(file)
+    }
+
+    pub fn recovery_lock() -> io::Result<File> {
+        let dir = directory()?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let anchored = open_directory(&dir)?;
+        let path = PathBuf::from(format!(
+            "/proc/self/fd/{}/recovery-lock",
+            anchored.as_raw_fd()
+        ));
+        let file = open(&path, true)?;
+        // The returned file keeps this advisory lock alive throughout hooks and verification.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(file)
     }

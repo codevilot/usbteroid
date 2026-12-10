@@ -1,5 +1,8 @@
 # Recovery
 
+See the [USB Recovery Engine guide](usb-recovery-engine.md) for scoped recovery, companion topology, application hooks and verification.
+
+
 `heal` and `auto --dry-run` preview plans. A Linux mutation requires a selected, uniquely identifiable video-only UVC device and `--approve-isolated`. For a manually confirmed persistent communication fault, preview and then approve the target in a dedicated test environment:
 
 ```sh

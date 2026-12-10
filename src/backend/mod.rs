@@ -72,6 +72,61 @@ pub struct TraceFormat {
 }
 
 pub trait Backend {
+    fn recovery_interrupted(&self) -> bool {
+        false
+    }
+
+    fn attachment_events(&self) -> Result<Box<dyn crate::topology::AttachmentEvents>, Error> {
+        Err(Error::Unsupported("USB attachment events"))
+    }
+
+    fn ports(&self, _devices: &[Device]) -> Result<Vec<crate::topology::Port>, Error> {
+        Ok(Vec::new())
+    }
+
+    fn warm_reset_supported(&self, _device: &Device) -> bool {
+        false
+    }
+
+    fn warm_reset(
+        &mut self,
+        _path: &str,
+        _target: Option<&Device>,
+    ) -> Result<crate::topology::WarmReset, Error> {
+        Err(Error::Unsupported("SuperSpeed warm reset"))
+    }
+
+    fn single_port_cycle(
+        &mut self,
+        _device: &Device,
+        _timing: crate::topology::PowerTiming,
+        _evidence: &mut crate::topology::PowerEvidence,
+    ) -> Result<(), Error> {
+        Err(Error::Unsupported("single port power cycle"))
+    }
+
+    fn companion_cycle(
+        &mut self,
+        _device: &Device,
+        _timing: crate::topology::PowerTiming,
+        _evidence: &mut crate::topology::PowerEvidence,
+    ) -> Result<(), Error> {
+        Err(Error::Unsupported("coordinated power cycle"))
+    }
+
+    fn communication_errors(
+        &self,
+        _device: &Device,
+        _duration: Duration,
+    ) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
+    /// Read additional device capability evidence on demand.
+    fn advertised_speed(&self, device: &Device) -> Option<crate::model::Speed> {
+        device.advertised
+    }
+
     fn snapshot(&self) -> Result<Vec<Device>, Error>;
     fn capabilities(&self, device: Option<&Device>) -> Capabilities;
 

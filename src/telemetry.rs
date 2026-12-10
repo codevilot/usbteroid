@@ -38,6 +38,15 @@ pub struct Usbmon {
 impl Usbmon {
     /// Parse one Linux usbmon text record. Count bulk and interrupt completions only.
     pub fn record(&mut self, line: &str) {
+        self.record_with_isochronous(line, false);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-native"))]
+    pub(crate) fn record_recovery(&mut self, line: &str) {
+        self.record_with_isochronous(line, true);
+    }
+
+    fn record_with_isochronous(&mut self, line: &str, include_isochronous: bool) {
         let mut fields = line.split_ascii_whitespace();
         let (Some(id), Some(time), Some(kind), Some(pipe)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
@@ -45,7 +54,9 @@ impl Usbmon {
             return;
         };
         let mut pipe = pipe.split(':');
-        if !matches!(pipe.next(), Some("Bi" | "Bo" | "Ii" | "Io")) {
+        let kind_and_direction = pipe.next();
+        let isochronous = include_isochronous && matches!(kind_and_direction, Some("Zi" | "Zo"));
+        if !isochronous && !matches!(kind_and_direction, Some("Bi" | "Bo" | "Ii" | "Io")) {
             return;
         }
         let Some(bus) = pipe.next().and_then(|value| value.parse().ok()) else {
@@ -69,7 +80,24 @@ impl Usbmon {
                 let (Some(code), Some(length)) = (fields.next(), fields.next()) else {
                     return;
                 };
-                let (Ok(code), Ok(length)) = (code.parse::<i32>(), length.parse::<u64>()) else {
+                let mut status = code.split(':');
+                let Some(code) = status.next().and_then(|field| field.parse::<i32>().ok()) else {
+                    return;
+                };
+                let packet_errors = if isochronous && kind == "C" {
+                    let Some(count) = status.nth(2).and_then(|field| field.parse::<u64>().ok())
+                    else {
+                        return;
+                    };
+                    count
+                } else {
+                    0
+                };
+                let length = if isochronous {
+                    0
+                } else if let Ok(length) = length.parse::<u64>() {
+                    length
+                } else {
                     return;
                 };
                 if self.samples.len() >= MAX_ADDRESSES && !self.samples.contains_key(&address) {
@@ -78,6 +106,14 @@ impl Usbmon {
                 }
                 let samples = self.samples.entry(address).or_default();
                 samples.stats.completions += 1;
+                if packet_errors > 0 {
+                    samples.stats.errors = samples.stats.errors.saturating_add(packet_errors);
+                    *samples
+                        .stats
+                        .error_codes
+                        .entry("ISO_PACKET_ERROR")
+                        .or_default() += packet_errors;
+                }
                 if code == 0 && kind == "C" {
                     samples.stats.payload_bytes =
                         samples.stats.payload_bytes.saturating_add(length);

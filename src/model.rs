@@ -114,3 +114,73 @@ pub enum Confidence {
     High,
     Confirmed,
 }
+
+pub(crate) fn same_attachment(a: &Device, b: &Device) -> bool {
+    a.path == b.path
+        && a.bus == b.bus
+        && a.address == b.address
+        && (a.vid, a.pid, &a.serial, a.speed, &a.drivers)
+            == (b.vid, b.pid, &b.serial, b.speed, &b.drivers)
+}
+
+pub(crate) fn changed_attachments(
+    before: &[Device],
+    after: &[Device],
+    includes: impl Fn(&Device) -> bool,
+) -> std::collections::BTreeSet<String> {
+    fn index<'a>(
+        devices: &'a [Device],
+        includes: &impl Fn(&Device) -> bool,
+    ) -> std::collections::BTreeMap<&'a str, &'a Device> {
+        devices
+            .iter()
+            .filter(|d| includes(d))
+            .map(|d| (d.path.as_str(), d))
+            .collect()
+    }
+    let before = index(before, &includes);
+    let after = index(after, &includes);
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| {
+            !before
+                .get(*path)
+                .zip(after.get(*path))
+                .is_some_and(|(a, b)| same_attachment(a, b))
+        })
+        .map(|path| (*path).to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_diff_detects_replacement_and_reenumeration() {
+        let device = |path: &str, address, serial: &str| Device {
+            path: path.into(),
+            address,
+            serial: Some(serial.into()),
+            ..Device::default()
+        };
+        let before = [
+            device("1-1", 2, "original"),
+            device("1-2", 3, "same"),
+            device("1-3", 4, "removed"),
+        ];
+        let after = [
+            device("1-1", 2, "replacement"),
+            device("1-2", 5, "same"),
+            device("1-4", 6, "added"),
+        ];
+        let changes = changed_attachments(&before, &after, |d| d.path != "1-1");
+        assert_eq!(
+            changes.into_iter().collect::<Vec<_>>(),
+            ["1-2", "1-3", "1-4"]
+        );
+        assert!(changed_attachments(&before, &after, |_| true).contains("1-1"));
+        assert!(changed_attachments(&before, &before, |_| true).is_empty());
+    }
+}
