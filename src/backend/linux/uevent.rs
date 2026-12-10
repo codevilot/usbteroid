@@ -39,6 +39,26 @@ impl Socket {
         Ok(Self(fd))
     }
 
+    fn receive(&self, data: &mut [u8]) -> io::Result<Option<usize>> {
+        // The address and buffer remain writable through the synchronous syscall.
+        let mut sender: libc::sockaddr_nl = unsafe { mem::zeroed() };
+        let mut size = mem::size_of_val(&sender) as libc::socklen_t;
+        let count = unsafe {
+            libc::recvfrom(
+                self.0.as_raw_fd(),
+                data.as_mut_ptr().cast(),
+                data.len(),
+                libc::MSG_TRUNC,
+                (&raw mut sender).cast(),
+                &mut size,
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((sender.nl_pid == 0).then_some(count as usize))
+    }
+
     pub(super) fn wait(&self, timeout: Duration) -> io::Result<bool> {
         let start = Instant::now();
         let mut data = [0u8; 8192];
@@ -60,41 +80,78 @@ impl Socket {
                 -1 => return Err(io::Error::last_os_error()),
                 _ => {}
             }
-            // The address storage and receive buffer are initialized and writable.
-            let mut sender: libc::sockaddr_nl = unsafe { mem::zeroed() };
-            let mut size = mem::size_of_val(&sender) as libc::socklen_t;
-            let count = unsafe {
-                libc::recvfrom(
-                    self.0.as_raw_fd(),
-                    data.as_mut_ptr().cast(),
-                    data.len(),
-                    libc::MSG_TRUNC,
-                    (&raw mut sender).cast(),
-                    &mut size,
-                )
-            };
-            if count < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ENOBUFS) {
+            match self.receive(&mut data) {
+                Ok(Some(count))
+                    if count >= data.len()
+                        || data[..count]
+                            .split(|b| *b == 0)
+                            .any(|part| part == b"SUBSYSTEM=usb") =>
+                {
                     return Ok(true);
                 }
-                if !matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) {
-                    return Err(error);
-                }
-            } else if sender.nl_pid == 0
-                && (count as usize >= data.len()
-                    || data[..count as usize]
-                        .split(|b| *b == 0)
-                        .any(|part| part == b"SUBSYSTEM=usb"))
-            {
-                return Ok(true);
+                Ok(_) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => return Ok(true),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
             }
             if start.elapsed() >= timeout {
                 return Ok(false);
             }
         }
     }
+}
+
+impl crate::topology::AttachmentEvents for Socket {
+    fn drain(&self) -> Result<Vec<crate::topology::AttachmentEvent>, crate::backend::Error> {
+        let mut events = Vec::new();
+        let mut data = [0u8; 8192];
+        for _ in 0..512 {
+            let count = match self.receive(&mut data) {
+                Ok(Some(count)) if count < data.len() => count,
+                Ok(Some(_)) => {
+                    return Err(io::Error::other("truncated USB attachment event").into());
+                }
+                Ok(None) => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(events),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(event) = attachment(&data[..count]) {
+                events.push(event);
+            }
+        }
+        Err(io::Error::other("USB attachment event budget exhausted").into())
+    }
+}
+
+fn attachment(data: &[u8]) -> Option<crate::topology::AttachmentEvent> {
+    use crate::topology::{AttachmentAction, AttachmentEvent};
+    let fields = || data.split(|byte| *byte == 0);
+    if !fields().any(|part| part == b"SUBSYSTEM=usb")
+        || !fields().any(|part| part == b"DEVTYPE=usb_device")
+    {
+        return None;
+    }
+    let action = match fields().find_map(|part| part.strip_prefix(b"ACTION="))? {
+        b"add" => AttachmentAction::Add,
+        b"remove" => AttachmentAction::Remove,
+        _ => return None,
+    };
+    let devpath = fields().find_map(|part| part.strip_prefix(b"DEVPATH="))?;
+    let path = std::str::from_utf8(devpath.rsplit(|byte| *byte == b'/').next()?).ok()?;
+    if !path.as_bytes().first()?.is_ascii_digit()
+        || !path
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(AttachmentEvent {
+        action,
+        path: path.to_owned(),
+    })
 }

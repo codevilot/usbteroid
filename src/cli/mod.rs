@@ -1,5 +1,7 @@
 mod audit;
 mod hardware;
+#[path = "recovery.rs"]
+mod scoped_cli;
 mod service;
 #[cfg(all(target_os = "linux", feature = "linux-native"))]
 mod telemetry;
@@ -53,6 +55,28 @@ fn parse_speed(value: &str) -> std::result::Result<Speed, String> {
 #[derive(Subcommand)]
 enum Command {
     Watch,
+    Monitor {
+        #[arg(long)]
+        watch: bool,
+    },
+    Topology {
+        #[arg(long)]
+        companion: bool,
+    },
+    Diagnose {
+        #[arg(long)]
+        superspeed: bool,
+    },
+    Recover(scoped_cli::Options),
+    Reset {
+        #[arg(long, required = true)]
+        warm: bool,
+        #[arg(long)]
+        port: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    History,
     Tree,
     Doctor,
     Heal {
@@ -121,6 +145,14 @@ pub fn run() -> Result {
         return Err("--apply requires --device and --approve-isolated".into());
     }
 
+    if let Some(Command::Recover(options)) = &args.command
+        && options.apply
+        && !args.dry_run
+        && !args.approve_isolated
+    {
+        return Err("--apply requires --device and --approve-isolated".into());
+    }
+
     match &args.command {
         Some(Command::Simulate { scenario, seed }) => {
             let single = [scenario.as_str()];
@@ -160,6 +192,12 @@ pub fn run() -> Result {
 #[cfg(all(target_os = "linux", feature = "linux-native"))]
 fn native(args: &Args) -> Result {
     let mut backend = usbteroid::backend::linux::Linux::default();
+    if let Some(Command::Recover(options)) = &args.command
+        && let Some((vid, pid)) = options.vendor_device
+        && let Some(path) = &args.device
+    {
+        backend.allow_unbound_vendor_device(path.clone(), vid, pid);
+    }
     if matches!(
         args.command,
         Some(Command::Test {
@@ -173,8 +211,10 @@ fn native(args: &Args) -> Result {
     {
         backend.authorize_power_experiment(path);
     }
-    if matches!(args.command, Some(Command::Watch | Command::Auto))
-        && let Err(error) = backend.subscribe()
+    if matches!(
+        args.command,
+        Some(Command::Watch | Command::Auto | Command::Monitor { watch: true })
+    ) && let Err(error) = backend.subscribe()
         && !args.quiet
     {
         eprintln!("usbteroid: netlink unavailable ({error}); sampling sysfs every 2 seconds");
@@ -222,6 +262,17 @@ fn execute(args: &Args, backend: &mut dyn Backend) -> Result {
             Ok(())
         };
     }
+    if matches!(args.command, Some(Command::History)) {
+        return scoped_cli::history(args);
+    }
+    if let Some(Command::Reset {
+        warm: true,
+        ref port,
+        apply,
+    }) = args.command
+    {
+        return scoped_cli::warm(args, backend, port, apply);
+    }
     if matches!(args.command, Some(Command::Logs)) {
         return match audit::read()? {
             Some(_) if args.device.is_some() => service::logs(args.json, args.device.as_deref()),
@@ -251,12 +302,53 @@ fn execute(args: &Args, backend: &mut dyn Backend) -> Result {
         .collect();
     if devices.is_empty()
         && args.device.is_some()
-        && !matches!(args.command, Some(Command::Watch | Command::Auto))
+        && !matches!(
+            args.command,
+            Some(Command::Watch | Command::Auto | Command::Monitor { watch: true })
+        )
     {
         return Err("USB path was not found".into());
     }
     match args.command {
-        Some(Command::Watch | Command::Auto) => watch(args, backend, snapshot),
+        Some(Command::Topology { companion }) => {
+            let ports = if companion {
+                backend.ports(&snapshot)?
+            } else {
+                Vec::new()
+            };
+            let devices: Vec<_> = devices.into_iter().map(scoped_cli::public_device).collect();
+            scoped_cli::output(
+                args,
+                "topology",
+                serde_json::json!({"devices":devices,"ports":ports}),
+            )
+        }
+        Some(Command::Diagnose { superspeed }) => {
+            let report: Vec<_> = devices
+                .into_iter()
+                .filter(|d| !superspeed || d.class != 9)
+                .map(|d| {
+                    let mut d = d.clone();
+                    d.advertised = backend.advertised_speed(&d);
+                    let assessment = assess(&d, &snapshot, None, args.expected);
+                    let nominal = args.expected.or(d.advertised).or(assessment.expected);
+                    serde_json::json!({"device":scoped_cli::public_device(&d),
+                        "expected_nominal_mbps":nominal.map(Speed::mbps), "assessment":assessment})
+                })
+                .collect();
+            scoped_cli::output(args, "diagnosis", serde_json::json!(report))
+        }
+        Some(Command::Recover(ref options)) => {
+            let target = args
+                .device
+                .as_ref()
+                .and(devices.first().copied())
+                .ok_or("recover requires --device and an enumerated target")?;
+            scoped_cli::run(args, options, backend, &snapshot, target)
+        }
+        Some(Command::Watch | Command::Auto | Command::Monitor { watch: true }) => {
+            watch(args, backend, snapshot)
+        }
         Some(Command::Test {
             method,
             apply,

@@ -17,7 +17,7 @@ pub(super) fn port_power(root: &Path, device: Option<&Device>) -> Support {
     let Some(port) = device.path.rsplit(['-', '.']).next() else {
         return Support::Unsupported;
     };
-    let control = super::power::port_dir(root, parent, port).join("disable");
+    let control = super::ports::port_dir(root, parent, port).join("disable");
     match fs::metadata(&control) {
         Ok(_) => match super::path_access(&control, libc::W_OK) {
             Ok(()) => Support::Unverified,
@@ -93,7 +93,7 @@ fn format_fields(format: &str) -> Vec<String> {
 }
 
 pub(super) fn communication_fault(stats: &crate::telemetry::TransferStats) -> bool {
-    let candidates = ["EPROTO", "ETIMEDOUT", "EOVERFLOW"]
+    let candidates = ["EPROTO", "EPIPE", "ETIMEDOUT", "EOVERFLOW"]
         .into_iter()
         .map(|code| stats.error_codes.get(code).copied().unwrap_or_default())
         .sum::<u64>();

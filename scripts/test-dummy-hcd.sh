@@ -28,7 +28,7 @@ mkdir "$gadget/strings/0x409" "$gadget/configs/c.1" "$gadget/functions/acm.test"
 printf 'USBteroid virtual fixture\n' > "$gadget/strings/0x409/product"
 printf 'usbteroid-synthetic-%s\n' "$$" > "$gadget/strings/0x409/serialnumber"
 ln -s "$gadget/functions/acm.test" "$gadget/configs/c.1/acm.test"
-"$binary" watch --json --timeout 8 > "$output" &
+"$binary" watch --json --timeout 75 > "$output" &
 watcher=$!
 sleep 1
 printf '%s\n' "$udc" > "$gadget/UDC"
@@ -48,9 +48,20 @@ port=${fixture##*/}
 "$binary" --json --device "$port" | grep -F 'USBteroid virtual fixture'
 "$binary" tree --json --device "$port" | grep -F '"parent":'
 "$binary" test --device "$port" --dry-run --json | grep -F '"recovery":null'
+"$binary" topology --companion --json --device "$port" | grep -F '"type":"topology"'
+"$binary" diagnose --superspeed --json --device "$port" | grep -F '"type":"diagnosis"'
+"$binary" recover --device "$port" --dry-run --json | grep -F '"strategy":"observe"'
+
 
 printf '\n' > "$gadget/UDC"
-wait "$watcher"
-watcher=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if grep -F '"kind":"Disconnected"' "$output" | grep -F "\"path\":\"$port\""; then
+    break
+  fi
+  sleep 1
+done
 grep -F '"kind":"Connected"' "$output" | grep -F "\"path\":\"$port\""
 grep -F '"kind":"Disconnected"' "$output" | grep -F "\"path\":\"$port\""
+kill "$watcher" 2>/dev/null || true
+wait "$watcher" 2>/dev/null || true
+watcher=

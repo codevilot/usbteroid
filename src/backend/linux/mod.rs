@@ -1,8 +1,10 @@
 mod descriptors;
+mod ports;
 mod power;
 mod probe;
 mod rebind;
 mod uevent;
+mod usbfs;
 pub mod usbmon;
 
 use crate::{
@@ -11,6 +13,7 @@ use crate::{
     recovery::Action,
 };
 use std::{
+    collections::BTreeMap,
     ffi::CString,
     fs, io,
     os::{
@@ -22,11 +25,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+const REALSENSE_D405: (u16, u16) = (0x8086, 0x0b5b);
+type D405SerialLookup = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
+
+/// Defer common termination signals on the calling thread until scoped cleanup completes.
+pub fn with_recovery_signals_blocked<T>(operation: impl FnOnce() -> T) -> io::Result<T> {
+    let _signals = power::SignalMask::block()?;
+    Ok(operation())
+}
+
 pub struct Linux {
     root: PathBuf,
     events: Option<uevent::Socket>,
     power_target: Option<String>,
     trace: OnceLock<(Support, Vec<crate::backend::TraceFormat>)>,
+    d405_serial_lookup: Option<D405SerialLookup>,
+    recovery_vendor: Option<(String, u16, u16)>,
 }
 
 impl Default for Linux {
@@ -36,20 +50,95 @@ impl Default for Linux {
             events: None,
             power_target: None,
             trace: OnceLock::new(),
+            d405_serial_lookup: None,
+            recovery_vendor: None,
         }
     }
 }
 
 impl Linux {
+    /// Use an optional RealSense SDK serial lookup keyed by Linux USB port path.
+    ///
+    /// The callback must return a fresh mapping and omit ambiguous devices.
+    /// It is called only when an eligible D405 has no USB serial.
+    pub fn with_d405_serial_lookup(
+        mut self,
+        lookup: impl Fn() -> BTreeMap<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.d405_serial_lookup = Some(Box::new(lookup));
+        self
+    }
+
     /// Authorize a single isolated experiment selected by the caller.
     pub fn authorize_power_experiment(&mut self, path: &str) {
         self.power_target = Some(path.to_owned());
+    }
+
+    fn fill_d405_serials(&self, devices: &mut [Device]) {
+        let Some(lookup) = self.d405_serial_lookup.as_ref() else {
+            return;
+        };
+        if !devices.iter().any(needs_d405_serial) {
+            return;
+        }
+        let serials = lookup();
+        for device in devices
+            .iter_mut()
+            .filter(|device| needs_d405_serial(device))
+        {
+            if let Some(serial) = serials.get(&device.path).map(|s| s.trim())
+                && !serial.is_empty()
+            {
+                device.serial = Some(format!("realsense-sdk:{serial}"));
+            }
+        }
+    }
+
+    pub fn allow_unbound_vendor_device(&mut self, path: String, vid: u16, pid: u16) {
+        self.recovery_vendor = Some((path, vid, pid));
+    }
+
+    fn apply_vendor_opt_in(&self, devices: &mut [Device]) {
+        let Some((path, vid, pid)) = &self.recovery_vendor else {
+            return;
+        };
+        if let Some(device) = devices
+            .iter_mut()
+            .find(|d| &d.path == path && (d.vid, d.pid) == (*vid, *pid))
+            && matches!(device.class, 0 | 0xff)
+            && device.interface_classes == [0xff]
+            && device.drivers.is_empty()
+        {
+            // Also reject an interface for which the class could not be read.
+            let sysfs = self.root.join(path);
+            if let Ok(mut entries) = fs::read_dir(sysfs) {
+                let prefix = format!("{path}:");
+                let valid = entries.all(|entry| {
+                    entry.is_ok_and(|entry| {
+                        !entry.file_name().to_string_lossy().starts_with(&prefix)
+                            || (hex(&entry.path(), "bInterfaceClass") == Some(0xff)
+                                && !entry.path().join("driver").is_symlink())
+                    })
+                });
+                device.protected = !valid;
+            }
+        }
+    }
+
+    fn lock_hub(&self, hub: &Device) -> io::Result<fs::File> {
+        let directory = fs::File::open(self.root.join(&hub.path))?;
+        lock(&directory)?;
+        Ok(directory)
     }
 
     pub fn subscribe(&mut self) -> Result<(), Error> {
         self.events = Some(uevent::Socket::open()?);
         Ok(())
     }
+}
+
+fn needs_d405_serial(device: &Device) -> bool {
+    (device.vid, device.pid) == REALSENSE_D405 && !device.protected && device.serial.is_none()
 }
 
 fn read(path: &Path, name: &str) -> Option<String> {
@@ -85,6 +174,11 @@ fn device(path: &Path) -> Option<Device> {
         )
     };
     let class = u8::try_from(hex(path, "bDeviceClass")?).ok()?;
+    let vid = hex(path, "idVendor")?;
+    let pid = hex(path, "idProduct")?;
+    // The D405 uses a composite device descriptor for its UVC interfaces.
+    let supported_video_class =
+        matches!(class, 0 | 14) || (class == 0xef && (vid, pid) == REALSENSE_D405);
     let mut drivers = Vec::new();
     let mut interface_classes = Vec::new();
     let mut video_only = true;
@@ -152,15 +246,15 @@ fn device(path: &Path) -> Option<Device> {
         class,
         usb_release,
         companion,
-        vid: hex(path, "idVendor")?,
-        pid: hex(path, "idProduct")?,
+        vid,
+        pid,
         manufacturer: read(path, "manufacturer"),
         product: read(path, "product"),
         serial: read(path, "serial"),
         speed: read(path, "speed").as_deref().and_then(Speed::parse),
         subclass: hex(path, "bDeviceSubClass").and_then(|c| u8::try_from(c).ok()),
         protocol: hex(path, "bDeviceProtocol").and_then(|c| u8::try_from(c).ok()),
-        protected: !matches!(class, 0 | 14) || !video_only || interface_classes.is_empty(),
+        protected: !supported_video_class || !video_only || interface_classes.is_empty(),
         interface_classes,
         drivers,
         power_state: read(path, "power/runtime_status"),
@@ -207,11 +301,116 @@ fn lock(file: &fs::File) -> io::Result<()> {
 }
 
 impl Backend for Linux {
+    fn recovery_interrupted(&self) -> bool {
+        power::interrupted()
+    }
+
+    fn attachment_events(&self) -> Result<Box<dyn crate::topology::AttachmentEvents>, Error> {
+        Ok(Box::new(uevent::Socket::open()?))
+    }
+
+    fn ports(&self, devices: &[Device]) -> Result<Vec<crate::topology::Port>, Error> {
+        Ok(ports::inventory(self, devices))
+    }
+
+    fn warm_reset_supported(&self, device: &Device) -> bool {
+        cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
+            && !device.protected
+            && device.identity().is_some()
+            && device.speed.is_some_and(|speed| speed >= Speed::Super)
+    }
+
+    fn warm_reset(
+        &mut self,
+        path: &str,
+        target: Option<&Device>,
+    ) -> Result<crate::topology::WarmReset, Error> {
+        ports::reset(self, path, target)
+    }
+
+    fn single_port_cycle(
+        &mut self,
+        target: &Device,
+        timing: crate::topology::PowerTiming,
+        evidence: &mut crate::topology::PowerEvidence,
+    ) -> Result<(), Error> {
+        power::single(self, target, timing, evidence)
+    }
+
+    fn companion_cycle(
+        &mut self,
+        target: &Device,
+        timing: crate::topology::PowerTiming,
+        evidence: &mut crate::topology::PowerEvidence,
+    ) -> Result<(), Error> {
+        if target.protected {
+            return Err(Error::Unsupported("protected USB device"));
+        }
+        power::run(self, target, timing, Some(evidence))
+    }
+
+    fn communication_errors(
+        &self,
+        device: &Device,
+        duration: Duration,
+    ) -> Result<Option<u64>, Error> {
+        if usbmon::support() != Support::Supported {
+            return Ok(None);
+        }
+        let (capture, _, truncated) = usbmon::capture_recovery(duration)?;
+        if truncated || capture.address_limit_reached {
+            return Ok(None);
+        }
+        let after = self.snapshot()?;
+        if !after.iter().any(|d| {
+            d.path == device.path
+                && d.bus == device.bus
+                && d.address == device.address
+                && d.speed == device.speed
+                && same_physical_device(device, d, &after)
+        }) {
+            return Ok(None);
+        }
+        Ok(capture
+            .finish()
+            .get(&(device.bus, device.address))
+            .map(|stats| stats.errors))
+    }
+
+    fn advertised_speed(&self, device: &Device) -> Option<Speed> {
+        device.advertised.or_else(|| {
+            if device.usb_release.is_none_or(|release| release < 0x0201) {
+                return None;
+            }
+            let file = open_usb(device).ok()?;
+            let mut header = [0; 5];
+            if usbfs::control(&file, 0x80, 6, 15 << 8, 0, &mut header).ok()? != header.len() {
+                return None;
+            }
+            let length = u16::from_le_bytes([header[2], header[3]]) as usize;
+            if header[..2] != [5, 15] || !(5..=4096).contains(&length) {
+                return None;
+            }
+            let mut bos = vec![0; length];
+            let bytes = usbfs::control(&file, 0x80, 6, 15 << 8, 0, &mut bos).ok()?;
+            let fresh = self.snapshot().ok()?;
+            if !fresh
+                .iter()
+                .any(|d| crate::model::same_attachment(device, d))
+            {
+                return None;
+            }
+            descriptors::advertised_speed(bos.get(..bytes)?)
+        })
+    }
+
     fn snapshot(&self) -> Result<Vec<Device>, Error> {
         let mut devices: Vec<_> = fs::read_dir(&self.root)?
             .filter_map(Result::ok)
             .filter_map(|entry| device(&entry.path()))
             .collect();
+        self.fill_d405_serials(&mut devices);
+        self.apply_vendor_opt_in(&mut devices);
         devices.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(devices)
     }
@@ -326,7 +525,7 @@ impl Backend for Linux {
         if usbmon::support() != Support::Supported {
             return Ok(false);
         }
-        let (capture, _, truncated) = usbmon::capture(duration)?;
+        let (capture, _, truncated) = usbmon::capture_recovery(duration)?;
         if truncated || capture.address_limit_reached {
             return Ok(false);
         }
@@ -361,8 +560,24 @@ impl Backend for Linux {
                     "isolated port power experiment requires approval",
                 ));
             }
-            return power::run(self, target);
+            return power::run(
+                self,
+                target,
+                crate::topology::PowerTiming {
+                    off: Duration::from_millis(250),
+                    settle: Duration::ZERO,
+                    usb3_first: true,
+                },
+                None,
+            );
         }
+        let hubs = self.snapshot()?;
+        let _hub_lock = target
+            .parent
+            .as_ref()
+            .and_then(|parent| hubs.iter().find(|d| &d.path == parent))
+            .map(|hub| self.lock_hub(hub))
+            .transpose()?;
         if action == Action::DriverRebind {
             return rebind::run(self, target);
         }
@@ -433,10 +648,12 @@ mod tests {
             [5, 15, 15, 0, 1, 10, 16, 3, 0, 14, 0, 0, 0, 0, 0],
         )?;
         let devices = Linux {
-            root: fixture,
+            root: fixture.clone(),
             events: None,
             power_target: None,
             trace: OnceLock::new(),
+            d405_serial_lookup: None,
+            recovery_vendor: None,
         }
         .snapshot()?;
         let target = devices
@@ -449,6 +666,33 @@ mod tests {
         assert_eq!(target.urb_count, Some(42));
         assert!(target.protected);
         assert!(assess(target, &devices, None, None).suspected_fallback);
+
+        let path = fixture.join("1-2");
+        let interface = path.join("1-2:1.0");
+        fs::create_dir(&interface)?;
+        fs::write(path.join("bDeviceClass"), "ef")?;
+        fs::write(interface.join("bInterfaceClass"), "0e")?;
+        std::os::unix::fs::symlink("/mock/uvcvideo", interface.join("driver"))?;
+        assert!(device(&path).ok_or(Error::TargetChanged)?.protected);
+
+        fs::write(path.join("idVendor"), "8086")?;
+        fs::write(path.join("idProduct"), "0b5b")?;
+        assert!(!device(&path).ok_or(Error::TargetChanged)?.protected);
+
+        let mut eligible = device(&path).ok_or(Error::TargetChanged)?;
+        let mut backend = Linux::default()
+            .with_d405_serial_lookup(|| BTreeMap::from([("1-2".into(), "sdk-serial".into())]));
+        backend.root = fixture;
+        backend.fill_d405_serials(std::slice::from_mut(&mut eligible));
+        assert_eq!(eligible.serial.as_deref(), Some("realsense-sdk:sdk-serial"));
+        eligible.serial = Some("usb-serial".into());
+        backend.fill_d405_serials(std::slice::from_mut(&mut eligible));
+        assert_eq!(eligible.serial.as_deref(), Some("usb-serial"));
+
+        let nonvideo = path.join("1-2:1.1");
+        fs::create_dir(&nonvideo)?;
+        fs::write(nonvideo.join("bInterfaceClass"), "03")?;
+        assert!(device(&path).ok_or(Error::TargetChanged)?.protected);
         Ok(())
     }
 }
